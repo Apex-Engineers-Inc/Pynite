@@ -109,8 +109,13 @@ assert delta_2 == pytest.approx(delta_1/2)
 Run tests inside the managed environment using `uv run`:
 
 ```bash
-uv run --locked pytest
+uv run --locked rustest
 ```
+
+The test runner is [rustest](https://github.com/Apex-Engineers-Inc/rustest), which needs Python 3.12
+or newer. Tests are written in pytest style and still `import pytest`: rustest provides that module,
+and pytest itself is not installed. Do not use `unittest`'s `self.subTest()`. rustest 1.1.0 ignores
+failures inside it, so the test always passes.
 
 ## Linting
 

@@ -518,20 +518,3 @@ def test_screenshot_interact_captures_before_finalizing(tmp_path, monkeypatch):
         f"render window was finalized before its contents were captured: {events}"
     )
     assert out_file.exists() and out_file.stat().st_size > 0
-
-
-# ============================================================================
-# Manual entry point for running tests in an IDE
-# ============================================================================
-
-if __name__ == "__main__":
-    import sys
-    args = [
-        "-v",
-        "--color=yes",
-        "--maxfail=3",
-        "--disable-warnings",
-        __file__,
-    ]
-    print("Running PyNite renderer tests directly...")
-    sys.exit(pytest.main(args))

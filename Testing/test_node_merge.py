@@ -224,10 +224,3 @@ def test_merged_node_loads_balance_support_reactions():
     assert fixed.RxnMZ['D'] == pytest.approx(30)
     assert fixed.RxnFY['Factored'] == pytest.approx(36)
     assert fixed.RxnMZ['Factored'] == pytest.approx(31.2)
-
-
-if __name__ == "__main__":
-    import sys
-    import pytest
-    # Allow running this file directly for convenience
-    sys.exit(pytest.main([__file__, "-q"]))

@@ -7,7 +7,6 @@ These tests verify that when a mesh is regenerated:
 3. The mesh can be regenerated multiple times with different properties
 """
 
-import pytest
 from Pynite import FEModel3D
 
 
@@ -196,7 +195,3 @@ def test_multiple_meshes_independent_regeneration():
     for node_name in mesh2_nodes:
         assert node_name in model.nodes, \
             f"Node {node_name} from Mesh2 was removed when Mesh1 was regenerated"
-
-
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])

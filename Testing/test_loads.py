@@ -106,9 +106,8 @@ class TestLoads(unittest.TestCase):
         # print('M1 Fixed End Reaction Vector: ', Beam.members['M1'].fer())
         # Reactions
         for node_name in ('N1', 'N2'):
-            with self.subTest(node=node_name):
-                rxn = Beam.nodes[node_name].RxnFX['Combo 1']
-                self.assertAlmostEqual(rxn/-25.0, 1.0, 2)
+            rxn = Beam.nodes[node_name].RxnFX['Combo 1']
+            self.assertAlmostEqual(rxn/-25.0, 1.0, 2, msg=node_name)
 
     def test_dist_load_zero_length_rejected(self):
         '''

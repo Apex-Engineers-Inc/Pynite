@@ -78,13 +78,10 @@ class Test_Support_Settlement(unittest.TestCase):
         # Check each textbook value against the Pynite calculated value
         for name, text_rxn in textbook_rxns:
 
-            # The `subTest` context manager prints which, if any, of the nodes fail the test
-            with self.subTest(node=name):
+            # Get the reaction at the node
+            PyNite_rxn = beam.nodes[name].RxnFY['Combo 1']
 
-                # Get the reaction at the node
-                PyNite_rxn = beam.nodes[name].RxnFY['Combo 1']
-
-                # There are some known rounding errors in the "textbook values" listed above. These
-                # rounding errors cause up to a 7.6% difference from the theoretical solution.
-                # Check that the Pynite reactions are within 7.6% of the textbook values
-                self.assertLess(abs(PyNite_rxn/text_rxn - 1), 0.076)
+            # There are some known rounding errors in the "textbook values" listed above. These
+            # rounding errors cause up to a 7.6% difference from the theoretical solution.
+            # Check that the Pynite reactions are within 7.6% of the textbook values
+            self.assertLess(abs(PyNite_rxn/text_rxn - 1), 0.076, msg=name)

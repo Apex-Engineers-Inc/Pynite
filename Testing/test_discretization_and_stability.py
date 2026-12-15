@@ -719,11 +719,3 @@ class TestLoadDistributionAfterDiscretization:
         # First sub-member should have the point load
         first_sub = model.members['M1'].sub_members['M1a']
         assert len(first_sub.PtLoads) == 1
-
-
-# =============================================================================
-# Run tests if executed directly
-# =============================================================================
-
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])

@@ -40,19 +40,14 @@ class Test_End_Release(unittest.TestCase):
         TorqueBeam.analyze(check_statics=True)
         # Support reactions (around local x axis) at each end
         left_Rxn = TorqueBeam.nodes['N1'].RxnMX['Combo 1']
-        # subTest context manager prints which portion fails, if any
-        with self.subTest(left_Rxn=left_Rxn):
-            self.assertAlmostEqual(left_Rxn, -6.07, 2)
+        self.assertAlmostEqual(left_Rxn, -6.07, 2, msg='left_Rxn')
 
         right_Rxn = TorqueBeam.nodes['N2'].RxnMX['Combo 1']
-        with self.subTest(right_Rxn=right_Rxn):
-            self.assertAlmostEqual(right_Rxn, -8.93, 2)
+        self.assertAlmostEqual(right_Rxn, -8.93, 2, msg='right_Rxn')
 
         # Max/min torques on the beam
         max_torque = TorqueBeam.members['M1'].max_torque()
-        with self.subTest(max_torque=max_torque):
-            self.assertAlmostEqual(max_torque, 8.93, 2)
+        self.assertAlmostEqual(max_torque, 8.93, 2, msg='max_torque')
 
         min_torque = TorqueBeam.members['M1'].min_torque()
-        with self.subTest(min_torque=min_torque):
-            self.assertAlmostEqual(min_torque, -6.07, 2)
+        self.assertAlmostEqual(min_torque, -6.07, 2, msg='min_torque')

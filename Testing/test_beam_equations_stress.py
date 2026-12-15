@@ -1030,7 +1030,3 @@ class TestModelLevelExtractionAccuracy:
             assert_allclose(model_level['Mz'], individual['Mz'], rtol=1e-6)
             assert_allclose(model_level['Fx'], individual['Fx'], rtol=1e-6)
             assert_allclose(model_level['Mx'], individual['Mx'], rtol=1e-6)
-
-
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])

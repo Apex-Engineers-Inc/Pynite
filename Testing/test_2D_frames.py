@@ -63,7 +63,6 @@ class Test_2D_Frame(unittest.TestCase):
         # Analyze the model
         frame.analyze()
 
-        # subTest context manager prints which portion fails, if any
         correct_values = [('N1', {'RxnFX': 11.6877,
                                   'RxnFY': 30,
                                   'RxnMZ': -1810.0745}),
@@ -72,13 +71,12 @@ class Test_2D_Frame(unittest.TestCase):
                                   'RxnMZ': 1810.0745})]
 
         for name, values in correct_values:
-            with self.subTest(node=name):
-                node = frame.nodes[name]
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(node.RxnFX['Combo 1']/values['RxnFX'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnFY['Combo 1']/values['RxnFY'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnMZ['Combo 1']/values['RxnMZ'], 1.0, 2)
+            node = frame.nodes[name]
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            self.assertAlmostEqual(node.RxnFX['Combo 1']/values['RxnFX'], 1.0, 2, msg=name)
+            self.assertAlmostEqual(node.RxnFY['Combo 1']/values['RxnFY'], 1.0, 2, msg=name)
+            self.assertAlmostEqual(node.RxnMZ['Combo 1']/values['RxnMZ'], 1.0, 2, msg=name)
 
     def test_XY_member_ptload(self):
         frame = FEModel3D()
@@ -159,7 +157,6 @@ class Test_2D_Frame(unittest.TestCase):
         # Analyze the model
         frame.analyze()
 
-        # subTest context manager prints which portion fails, if any
         # Check reactions at N1 and N6
         correct_reactions = [('N1', {'RxnFZ': 11.6877,
                                      'RxnFY': 30,
@@ -168,13 +165,12 @@ class Test_2D_Frame(unittest.TestCase):
                                      'RxnFY': 30,
                                      'RxnMX': -1810.0745})]
         for name, values in correct_reactions:
-            with self.subTest(node=name):
-                node = frame.nodes[name]
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(node.RxnFZ['Combo 1']/values['RxnFZ'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnFY['Combo 1']/values['RxnFY'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnMX['Combo 1']/values['RxnMX'], 1.0, 2)
+            node = frame.nodes[name]
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            self.assertAlmostEqual(node.RxnFZ['Combo 1']/values['RxnFZ'], 1.0, 2, msg=name)
+            self.assertAlmostEqual(node.RxnFY['Combo 1']/values['RxnFY'], 1.0, 2, msg=name)
+            self.assertAlmostEqual(node.RxnMX['Combo 1']/values['RxnMX'], 1.0, 2, msg=name)
 
         # Check displacements at N3 and N4
         correct_displacements = [('N3', {'DY': -6.666757,
@@ -182,12 +178,11 @@ class Test_2D_Frame(unittest.TestCase):
                                  ('N4', {'DY': -6.666757,
                                          'RX': -0.032})]
         for name, values in correct_displacements:
-            with self.subTest(node=name):
-                node = frame.nodes[name]
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(node.DY['Combo 1']/values['DY'], 1.0, 2)
-                self.assertAlmostEqual(node.RX['Combo 1']/values['RX'], 1.0, 2)
+            node = frame.nodes[name]
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            self.assertAlmostEqual(node.DY['Combo 1']/values['DY'], 1.0, 2, msg=name)
+            self.assertAlmostEqual(node.RX['Combo 1']/values['RX'], 1.0, 2, msg=name)
 
     def test_XZ_ptload(self):
         # A simply supported beam with a point load.
@@ -219,11 +214,10 @@ class Test_2D_Frame(unittest.TestCase):
         correct_reactions = [('N1', -2.5),
                              ('N2', -2.5)]
         for node_name, rxn in correct_reactions:
-            with self.subTest(node=node_name):
-                calculated_reaction = SimpleBeam.nodes[node_name].RxnFY['Combo 1']
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(calculated_reaction/rxn, 1.0, 2)
+            calculated_reaction = SimpleBeam.nodes[node_name].RxnFY['Combo 1']
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            self.assertAlmostEqual(calculated_reaction/rxn, 1.0, 2, msg=node_name)
 
     def test_Kassimali_3_35(self):
         """
