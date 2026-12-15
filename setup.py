@@ -23,6 +23,9 @@ setuptools.setup(
         'numpy',
         'PrettyTable',
         'scipy',
+        # Free-threaded builds start at 3.13. Older scipy corrupts the heap when SuperLU.solve runs
+        # on several threads, which analyze_linear does with the GIL off.
+        'scipy>=1.18.1; python_version >= "3.13"',
         'matplotlib',
     ],
     extras_require = {

@@ -20,7 +20,7 @@ from Pynite.LoadCombo import LoadCombo
 from Pynite.Mesh import Mesh, RectangleMesh, AnnulusMesh, FrustrumMesh, CylinderMesh
 from Pynite.ShearWall import ShearWall
 from Pynite import Analysis
-from Pynite.ParallelUtils import is_free_threaded, get_optimal_worker_count
+from Pynite.ParallelUtils import is_free_threaded, get_optimal_worker_count, superlu_solve_is_thread_safe
 
 if TYPE_CHECKING:
     from typing import Dict, List, Tuple, Union, Any
@@ -31,6 +31,19 @@ if TYPE_CHECKING:
 
 
 # %%
+def _lu_solve_shared(K11_factored, rhs):
+    """``scipy.linalg.lu_solve`` for an ``lu_factor`` result shared by several threads.
+
+    scipy's ``?getrs`` wrapper is flagged thread-safe but adds 1 to the caller's pivot array in
+    place for the duration of the call (scipy 1.18.1 and earlier). Threads sharing one ``piv``
+    then see pivots shifted by 1 or 2, and LAPACK swaps rows past the end of ``rhs``: a heap
+    corruption (0xc0000374) or a wrong answer. ``lu`` is only read, so only ``piv`` is copied.
+    """
+    from scipy.linalg import lu_solve
+    lu, piv = K11_factored
+    return lu_solve((lu, piv.copy()), rhs)
+
+
 class FEModel3D():
     """A 3D finite element model object. This object has methods and dictionaries to create, store,
        and retrieve results from a finite element model.
@@ -2084,8 +2097,7 @@ class FEModel3D():
                 disp1 = disp1.reshape(len(disp1), 1)
             else:
                 # Use the factored dense matrix (LU factorization tuple)
-                from scipy.linalg import lu_solve
-                disp1 = lu_solve(K11_factored, subtract(subtract(P1, FER1), matmul(K12, D2)))
+                disp1 = _lu_solve_shared(K11_factored, subtract(subtract(P1, FER1), matmul(K12, D2)))
 
             # Check for NaN or Inf values which indicate a singular matrix
             if np.any(np.isnan(disp1)) or np.any(np.isinf(disp1)):
@@ -2097,7 +2109,12 @@ class FEModel3D():
         """Performs first-order static analysis. This analysis procedure is much faster since it only assembles the global stiffness matrix once, rather than once for each load combination. It is not appropriate when non-linear behavior such as tension/compression only analysis or P-Delta analysis are required.
 
         On Python 3.14t (free-threaded build), this method automatically uses parallel processing
-        for improved performance when analyzing 4 or more load combinations.
+        for improved performance when analyzing 4 or more load combinations. The sparse solver
+        only runs in parallel on scipy 1.18.1 or newer; on older scipy, concurrent
+        ``SuperLU.solve`` calls corrupt the heap, so those combinations are solved one at a time.
+        Callers that run Pynite on many threads should set ``OPENBLAS_NUM_THREADS=1`` before
+        numpy is imported: with many Python threads calling numpy at once, larger OpenBLAS
+        thread counts can be dozens of times slower.
 
         :param log: Prints the analysis log to the console if set to True. Default is False.
         :type log: bool, optional
@@ -2182,7 +2199,8 @@ class FEModel3D():
 
         # Auto-detect parallel processing capability
         # Use threads if running on free-threaded Python (no GIL) with 4+ combos
-        use_parallel = is_free_threaded() and len(combo_list) >= 4
+        use_parallel = (is_free_threaded() and len(combo_list) >= 4
+                        and (not sparse or superlu_solve_is_thread_safe()))
 
         if use_parallel:
             # Parallel execution using ThreadPoolExecutor (free-threaded Python only)

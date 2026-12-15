@@ -5,6 +5,7 @@ This module provides utilities for detecting free-threaded Python (no-GIL)
 and parallelizing load combination analysis using ThreadPoolExecutor.
 """
 
+import re
 import sys
 import os
 
@@ -67,3 +68,21 @@ def get_optimal_worker_count(combo_count: int) -> int:
 
     # No point having more workers than combos
     return min(cpu_count, combo_count)
+
+
+def superlu_solve_is_thread_safe(version: str | None = None) -> bool:
+    """
+    Whether ``scipy.sparse.linalg.SuperLU.solve`` can be called from several threads at once.
+
+    On scipy 1.17.1 and older, concurrent ``SuperLU.solve`` calls corrupt the heap on
+    free-threaded Python, whether the threads share one factor or each have their own.
+    scipy 1.18.1 is the first release verified safe.
+
+    Args:
+        version: A scipy version string to check. Defaults to the installed scipy.
+    """
+    if version is None:
+        import scipy
+        version = scipy.__version__
+    match = re.match(r'(\d+)\.(\d+)\.(\d+)', version)
+    return match is not None and tuple(int(n) for n in match.groups()) >= (1, 18, 1)
