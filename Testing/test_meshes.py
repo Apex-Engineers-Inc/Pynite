@@ -1,6 +1,43 @@
 from Pynite import FEModel3D
-from Pynite.Rendering import Renderer
 from math import isclose
+import pytest
+
+
+@pytest.mark.parametrize('element_type', ['Quad', 'Rect'])
+@pytest.mark.parametrize('method, direction, extreme', [
+    ('max_shear', 'Qy', max), ('min_shear', 'Qy', min),
+    ('max_moment', 'My', max), ('min_moment', 'My', min),
+    ('max_membrane', 'Sxy', max), ('min_membrane', 'Sxy', min),
+])
+def test_mesh_result_combo_tags(element_type, method, direction, extreme):
+    """Tag envelopes match named-combination results for both supported element types."""
+    model = FEModel3D()
+    model.add_material('Material', 200000, 80000, 0.25, 1)
+    model.add_rectangle_mesh('Mesh', 1, 2, 2, 0.2, 'Material', element_type=element_type)
+    mesh = model.meshes['Mesh']
+    mesh.generate()
+    for node in model.nodes.values():
+        if isclose(node.Y, 0):
+            model.def_support(node.name, True, True, True, True, True, True)
+        elif isclose(node.Y, 2):
+            model.add_node_load(node.name, 'FX', 1)
+            model.add_node_load(node.name, 'FZ', 0.1)
+
+    for name, factor, tags in [('Untagged', 20, None), ('Empty', 10, []),
+                               ('Positive', 1, ['ULS']), ('Negative', -2, ['ULS']),
+                               ('Other', 5, ['SLS'])]:
+        model.add_load_combo(name, {'Case 1': factor}, tags)
+    model.analyze_linear()
+
+    query = getattr(mesh, method)
+    positive = query(direction, 'Positive')
+    negative = query(direction, 'Negative')
+    assert max(abs(positive), abs(negative)) > 1e-6
+    expected = extreme(positive, negative)
+    assert query(direction, ['ULS']) == pytest.approx(expected)
+    assert query(direction, ['Missing', 'ULS']) == pytest.approx(expected)
+    assert query(direction, ['Missing']) == 0.0
+    assert query(direction, []) == 0.0
 
 
 def test_rect_mesh_in_plane_stiffness():
@@ -102,13 +139,13 @@ def test_PCA_7_quad():
     # Max/min moment and max hoop tension as determined by PCA.
     My_max_PCA = 14804/1.3/1.7
     My_min_PCA = -3756/1.3/1.7
-    Sx_PCA = 55945/1.3/1.7
+    Sx_PCA = 55945/1.3/1.7  # noqa: F841
 
-    # From Timoshenko Section 117 (p. 485)
-    # The Timoshenko solution yields similar results to the PCA solution, but with a slightly larger margin of error
-    beta = (3*(1 - nu**2)/(R**2*t**2))**0.25  # Equation 275
-    My_max_Tim = (1 - 1/(beta*H))*w*R*H*t/(12*(1 - nu**2))**0.5
-    Qy_max_Tim = -(w*R*H*t)/(12*(1 - nu**2))**0.5*(2*beta - 1/H)
+    # From Timoshenko Section 117 (p. 485). These reference calculations
+    # provide a second theoretical comparison for the finite element results.
+    beta = (3*(1 - nu**2)/(R**2*t**2))**0.25  # Equation 275; noqa: F841
+    My_max_Tim = (1 - 1/(beta*H))*w*R*H*t/(12*(1 - nu**2))**0.5  # noqa: F841
+    Qy_max_Tim = -(w*R*H*t)/(12*(1 - nu**2))**0.5*(2*beta - 1/H)  # noqa: F841
 
     # Find the max/min moments at the top of any element
     My_min = -max([element.moment(0, 1)[1, 0] for element in tank_model.quads.values()])
@@ -191,13 +228,13 @@ def test_PCA_7_rect():
     # Max/min moment and max hoop tension as determined by PCA.
     My_max_PCA = 14804/1.3/1.7
     My_min_PCA = -3756/1.3/1.7
-    Sx_PCA = 55945/1.3/1.7
+    Sx_PCA = 55945/1.3/1.7  # noqa: F841
 
-    # From Timoshenko Section 117 (p. 485)
-    # The Timoshenko solution yields similar results to the PCA solution
-    beta = (3*(1 - nu**2)/(R**2*t**2))**0.25  # Equation 275
-    My_max_Tim = (1 - 1/(beta*H))*w*R*H*t/(12*(1 - nu**2))**0.5
-    Qy_max_Tim = -(w*R*H*t)/(12*(1 - nu**2))**0.5*(2*beta - 1/H)
+    # From Timoshenko Section 117 (p. 485). These reference calculations
+    # provide a second theoretical comparison for the finite element results.
+    beta = (3*(1 - nu**2)/(R**2*t**2))**0.25  # Equation 275; noqa: F841
+    My_max_Tim = (1 - 1/(beta*H))*w*R*H*t/(12*(1 - nu**2))**0.5  # noqa: F841
+    Qy_max_Tim = -(w*R*H*t)/(12*(1 - nu**2))**0.5*(2*beta - 1/H)  # noqa: F841
 
     My_max = tank_model.meshes['MSH1'].max_moment('My')
     My_min = tank_model.meshes['MSH1'].min_moment('My')
@@ -208,7 +245,6 @@ def test_PCA_7_rect():
     assert abs(1 - My_min/My_min_PCA) < 0.08, 'Failed plate cylinder flexure test.'
     assert My_max > 0, 'Failed plate cylinder sign convention test'
     assert abs(1 - Sx/20000) < 0.05, 'Failed plate cylinder hoop tension test.'
-
 
 if __name__ == '__main__':
 

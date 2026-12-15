@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Created on Mon Nov  6 20:52:31 2017
 
@@ -7,19 +6,18 @@ Created on Mon Nov  6 20:52:31 2017
 Optimized for performance with __slots__ and vectorized numpy operations.
 """
 from __future__ import annotations  # Allows more recent type hints features
-from typing import TYPE_CHECKING, Union
+from typing import TYPE_CHECKING
 
 import numpy as np
-from numpy import full, asarray, ndarray
+from numpy import full, ndarray
 
 if TYPE_CHECKING:
-    from typing import Any, List
-    from numpy.typing import NDArray
+    pass
 
 
 # %%
 # A mathematically continuous beam segment
-class BeamSegZ():
+class BeamSegZ:
     """
     A mathematically continuous beam segment with vectorized operations.
 
@@ -87,7 +85,10 @@ class BeamSegZ():
         self.EA: float = 0.0  # Axial stiffness of the beam segment
         self._length: float = 0.0  # Cached length
 
-    def Length(self) -> float:
+    def __repr__(self) -> str:
+        return f"BeamSegZ(x1={self.x1}, x2={self.x2})"
+
+    def length(self) -> float:
         """
         Returns the length of the segment (cached for performance).
         """
@@ -95,7 +96,7 @@ class BeamSegZ():
             self._length = self.x2 - self.x1
         return self._length
 
-    def Shear(self, x: Union[float, ndarray]) -> Union[float, ndarray]:
+    def shear(self, x: float | ndarray) -> float | ndarray:
         """
         Returns the shear force at location(s) 'x' on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -113,12 +114,12 @@ class BeamSegZ():
         V1 = self.V1
         w1 = self.w1
         w2 = self.w2
-        L = self.Length()
+        L = self.length()
 
         # V(x) = V1 + w1*x + x^2*(w2-w1)/(2L)
         return V1 + w1*x + x*x*(-w1 + w2)/(2*L)
 
-    def moment(self, x: Union[float, ndarray], P_delta: bool = False) -> Union[float, ndarray]:
+    def moment(self, x: float | ndarray, P_delta: bool = False) -> float | ndarray:
         """
         Returns the moment at location(s) on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -139,7 +140,7 @@ class BeamSegZ():
         M1 = self.M1
         w1 = self.w1
         w2 = self.w2
-        L = self.Length()
+        L = self.length()
 
         # M(x) = M1 - V1*x - w1*x^2/2 - x^3*(-w1+w2)/(6L)
         x2 = x * x
@@ -149,12 +150,12 @@ class BeamSegZ():
         if P_delta:
             P1 = self.P1
             delta_1 = self.delta1
-            delta_x = self.deflection(x, P_delta=False)  # Avoid recursion
+            delta_x = self.deflection(x, P_delta)
             M = M + P1*(delta_x - delta_1)
 
         return M
 
-    def axial(self, x: Union[float, ndarray]) -> Union[float, ndarray]:
+    def axial(self, x: float | ndarray) -> float | ndarray:
         """
         Returns the axial force at location(s) on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -172,12 +173,12 @@ class BeamSegZ():
         P1 = self.P1
         p1 = self.p1
         p2 = self.p2
-        L = self.Length()
+        L = self.length()
 
         # P(x) = P1 + (p2-p1)/(2L)*x^2 + p1*x
         return P1 + (p2 - p1)/(2*L)*x*x + p1*x
 
-    def Torsion(self, x: Union[float, ndarray] = 0) -> Union[float, ndarray]:
+    def torsion(self, x: float | ndarray = 0) -> float | ndarray:
         """
         Returns the torsional moment in the segment.
         Vectorized: accepts scalar or numpy array.
@@ -197,7 +198,7 @@ class BeamSegZ():
             return full(x.shape, self.T1)
         return self.T1
 
-    def slope(self, x: Union[float, ndarray], P_delta: bool = False) -> Union[float, ndarray]:
+    def slope(self, x: float | ndarray, P_delta: bool = False) -> float | ndarray:
         """
         Returns the slope of the elastic curve at location(s) along the segment.
         Vectorized: accepts scalar or numpy array.
@@ -219,7 +220,7 @@ class BeamSegZ():
         w1 = self.w1
         w2 = self.w2
         theta_1 = self.theta1
-        L = self.Length()
+        L = self.length()
         EI = self.EI
 
         x2 = x * x
@@ -236,7 +237,7 @@ class BeamSegZ():
 
         return theta_x
 
-    def deflection(self, x: Union[float, ndarray], P_delta: bool = False) -> Union[float, ndarray]:
+    def deflection(self, x: float | ndarray, P_delta: bool = False) -> float | ndarray:
         """
         Returns the deflection at location(s) on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -260,7 +261,7 @@ class BeamSegZ():
         w2 = self.w2
         theta_1 = self.theta1
         delta_1 = self.delta1
-        L = self.Length()
+        L = self.length()
         EI = self.EI
 
         x2 = x * x
@@ -277,7 +278,7 @@ class BeamSegZ():
             # Return the calculated deflection
             return delta_1 + theta_1*x + V1*x3/(6*EI) + w1*x4/(24*EI) + x2*(-M1)/(2*EI) + x5*(-w1 + w2)/(120*EI*L)
 
-    def axial_deflection(self, x: Union[float, ndarray]) -> Union[float, ndarray]:
+    def axial_deflection(self, x: float | ndarray) -> float | ndarray:
         """
         Returns the axial deflection at location(s) on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -296,7 +297,7 @@ class BeamSegZ():
         P1 = self.P1
         p1 = self.p1
         p2 = self.p2
-        L = self.Length()
+        L = self.length()
         EA = self.EA
 
         x2 = x * x
@@ -310,7 +311,7 @@ class BeamSegZ():
         """
         w1 = self.w1
         w2 = self.w2
-        L = self.Length()
+        L = self.length()
 
         # Determine possible locations of maximum shear
         if w1 - w2 == 0:
@@ -323,7 +324,7 @@ class BeamSegZ():
 
         # Evaluate at critical points
         x_vals = np.array([x1, 0.0, L])
-        V_vals = self.Shear(x_vals)
+        V_vals = self.shear(x_vals)
         return float(np.max(V_vals))
 
     def min_shear(self) -> float:
@@ -332,7 +333,7 @@ class BeamSegZ():
         """
         w1 = self.w1
         w2 = self.w2
-        L = self.Length()
+        L = self.length()
 
         # Determine possible locations of minimum shear
         if w1 - w2 == 0:
@@ -345,7 +346,7 @@ class BeamSegZ():
 
         # Evaluate at critical points
         x_vals = np.array([x1, 0.0, L])
-        V_vals = self.Shear(x_vals)
+        V_vals = self.shear(x_vals)
         return float(np.min(V_vals))
 
     def max_moment(self, P_delta: bool = False) -> float:
@@ -355,7 +356,7 @@ class BeamSegZ():
         w1 = self.w1
         w2 = self.w2
         V1 = self.V1
-        L = self.Length()
+        L = self.length()
 
         # Find the quadratic equation parameters
         a = -(w2-w1)/(2*L)
@@ -393,7 +394,7 @@ class BeamSegZ():
         w1 = self.w1
         w2 = self.w2
         V1 = self.V1
-        L = self.Length()
+        L = self.length()
 
         # Find the quadratic equation parameters
         a = -(w2-w1)/(2*L)
@@ -430,7 +431,7 @@ class BeamSegZ():
         """
         p1 = self.p1
         p2 = self.p2
-        L = self.Length()
+        L = self.length()
 
         # Determine possible locations of maximum axial force
         x_list = [0.0, L]
@@ -451,7 +452,7 @@ class BeamSegZ():
         """
         p1 = self.p1
         p2 = self.p2
-        L = self.Length()
+        L = self.length()
 
         # Determine possible locations of minimum axial force
         x_list = [0.0, L]
@@ -466,13 +467,13 @@ class BeamSegZ():
         P_vals = self.axial(x_vals)
         return float(np.min(P_vals))
 
-    def MaxTorsion(self) -> float:
+    def max_torsion(self) -> float:
         """
         Returns the maximum torsional moment in the segment.
         """
         return self.T1
 
-    def MinTorsion(self) -> float:
+    def min_torsion(self) -> float:
         """
         Returns the minimum torsional moment in the segment.
         """

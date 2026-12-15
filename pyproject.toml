@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "PyNiteFEA"
+version = "3.3.0"
+description = "A simple 3D structural finite element library for Python."
+readme = { file = "README.md", content-type = "text/markdown" }
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "D. Craig Brinck, PE, SE", email = "Building.Code@outlook.com" },
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Free Threading :: 2 - Beta",
+    "Operating System :: OS Independent",
+]
+# The version-marked floors are the first releases with prebuilt wheels for 3.14t and for
+# 3.15/3.15t on Windows, Linux and macOS, so installs on those interpreters never compile.
+dependencies = [
+    "matplotlib",
+    "matplotlib>=3.10.5; python_version >= '3.14'",
+    "matplotlib>=3.11.2; python_version >= '3.15'",
+    "numpy>=2.4.0",
+    "numpy>=2.5.2; python_version >= '3.15'",
+    "prettytable",
+    "scipy",
+    # Also the first scipy whose SuperLU.solve is safe on several threads, which analyze_linear
+    # does with the GIL off; free-threaded builds start at 3.13.
+    "scipy>=1.18.1; python_version >= '3.13'",
+]
+
+[project.optional-dependencies]
+all = [
+    "ipython",
+    "ipywidgets",
+    "jinja2",
+    "pyvista[all,trame]>=0.43.4",
+    "trame-jupyter-extension",
+    "vtk>=9.3.0",
+    "vtk>=9.7.2; python_version >= '3.14'",
+]
+vtk = [
+    "ipython",
+    "vtk>=9.3.0",
+    "vtk>=9.7.2; python_version >= '3.14'",
+]
+pyvista = [
+    "ipywidgets",
+    "pyvista[all,trame]>=0.43.4",
+    "trame-jupyter-extension",
+]
+reporting = [
+    "jinja2",
+]
+derivations = [
+    "jupyterlab",
+    "sympy",
+]
+
+[project.urls]
+Homepage = "https://github.com/JWock82/Pynite"
+
+[dependency-groups]
+dev = [
+    "coverage",
+    "flake8",
+    "pytest",
+]
+
+[tool.setuptools.packages.find]
+include = ["Pynite", "Pynite.*"]
+
+[tool.setuptools.package-data]
+Pynite = ["*html", "*.css", "*Full Logo No Buffer - Transparent.png"]

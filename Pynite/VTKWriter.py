@@ -5,6 +5,10 @@ This module contains the VTKWriter class, which fetches the FEModel3D data and w
 
 from __future__ import annotations # Allows more recent type hints features
 
+from Pynite._lazy_import import lazy_module
+
+# Apex: vtk is imported on first use so Pynite imports without it
+vtk = lazy_module('vtk')
 import os
 import tempfile
 import subprocess
@@ -15,25 +19,7 @@ from scipy.interpolate import RegularGridInterpolator
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from typing import Dict, Tuple, List
     from Pynite.FEModel3D import FEModel3D, Member3D
-
-# Lazy loading for vtk - only import when actually needed
-_vtk = None
-
-def _get_vtk():
-    """Lazily load vtk module when needed."""
-    global _vtk
-    if _vtk is None:
-        try:
-            import vtk
-            _vtk = vtk
-        except ImportError:
-            raise ImportError(
-                "vtk is required for VTK file writing features. "
-                "Install it with: pip install vtk"
-            )
-    return _vtk
 
 class VTKWriter:
     """
@@ -47,6 +33,9 @@ class VTKWriter:
         self._members_written = False
         self._quads_written = False
         self.log = log
+
+    def __repr__(self) -> str:
+        return f"VTKWriter(model={self.model!r})"
 
     def write_to_vtk(self, path: str):
         """
@@ -86,49 +75,49 @@ class VTKWriter:
         if self.log:
             print("- collecting node data...")
 
-        ugrid = _get_vtk().vtkUnstructuredGrid()
-        points = _get_vtk().vtkPoints()
+        ugrid = vtk.vtkUnstructuredGrid()
+        points = vtk.vtkPoints()
 
-        node_names = _get_vtk().vtkStringArray()
+        node_names = vtk.vtkStringArray()
         node_names.SetName("Name")
 
-        node_cells = _get_vtk().vtkCellArray()
-        node_ids: Dict[str, int] = {}
+        node_cells = vtk.vtkCellArray()
+        node_ids: dict[str, int] = {}
         for node in self.model.nodes.values():
             point_id = points.InsertNextPoint(node.X, node.Y, node.Z)
             node_ids[node.name] = point_id
             node_names.InsertValue(point_id, node.name)
-            vert = _get_vtk().vtkVertex()
+            vert = vtk.vtkVertex()
             vert.GetPointIds().SetId(0, point_id)
             node_cells.InsertNextCell(vert)
 
         ugrid.SetPoints(points)
-        ugrid.SetCells(_get_vtk().VTK_POINT_DATA, node_cells)
+        ugrid.SetCells(vtk.VTK_POINT_DATA, node_cells)
         ugrid.GetPointData().AddArray(node_names)
 
         #### LOAD SPECIFIC DATA ####
         for combo in self.model.load_combos.keys():
-            reaction_constraints = _get_vtk().vtkIntArray()
+            reaction_constraints = vtk.vtkIntArray()
             reaction_constraints.SetName("Reaction Constraints")
             reaction_constraints.SetNumberOfComponents(6)
 
-            displacements = _get_vtk().vtkDoubleArray()
-            displacements.SetName("Displacements D")
+            displacements = vtk.vtkDoubleArray()
+            displacements.SetName(f"Displacements D - {combo}")
             displacements.SetNumberOfComponents(3)
 
-            forces = _get_vtk().vtkDoubleArray()
+            forces = vtk.vtkDoubleArray()
             forces.SetName(f"Force Reactions F - {combo}")
             forces.SetNumberOfComponents(3)
 
-            moments = _get_vtk().vtkDoubleArray()
+            moments = vtk.vtkDoubleArray()
             moments.SetName(f"Moment Reactions M - {combo}")
             moments.SetNumberOfComponents(3)
 
-            force_loads = _get_vtk().vtkDoubleArray()
+            force_loads = vtk.vtkDoubleArray()
             force_loads.SetName(f"Loads F - {combo}")
             force_loads.SetNumberOfComponents(3)
 
-            moment_loads = _get_vtk().vtkDoubleArray()
+            moment_loads = vtk.vtkDoubleArray()
             moment_loads.SetName(f"Loads M - {combo}")
             moment_loads.SetNumberOfComponents(3)
 
@@ -143,13 +132,15 @@ class VTKWriter:
                 moments.InsertTuple3(node_id, node.RxnMX[combo], node.RxnMY[combo], node.RxnMZ[combo])
 
                 # calculate the NodeLoad for each node
-                fl: Dict[str,float] = {"X":0,"Y":0,"Z":0}
-                ml: Dict[str,float] = {"X":0,"Y":0,"Z":0}
+                fl: dict[str,float] = {"X":0,"Y":0,"Z":0}
+                ml: dict[str,float] = {"X":0,"Y":0,"Z":0}
                 for (f_or_m, direction), magnitude, case in node.NodeLoads:
+                    # Apply combination factors; omitted load cases contribute zero.
+                    factor = self.model.load_combos[combo].factors.get(case, 0)
                     if f_or_m == "F":
-                        fl[direction] += magnitude
+                        fl[direction] += magnitude * factor
                     elif f_or_m == "M":
-                        ml[direction] += magnitude
+                        ml[direction] += magnitude * factor
 
                 force_loads.InsertTuple3(node_id, fl["X"], fl["Y"], fl["Z"])
                 moment_loads.InsertTuple3(node_id, ml["X"], ml["Y"], ml["Z"])
@@ -161,7 +152,7 @@ class VTKWriter:
             ugrid.GetPointData().AddArray(force_loads)
             ugrid.GetPointData().AddArray(moment_loads)
 
-        writer = _get_vtk().vtkUnstructuredGridWriter()
+        writer = vtk.vtkUnstructuredGridWriter()
         writer.SetFileName(path)
         writer.SetInputData(ugrid)
         writer.Write()
@@ -178,16 +169,16 @@ class VTKWriter:
         if self.log:
             print(f"- collecting member data ({len(self.model.members)})...")
 
-        points = _get_vtk().vtkPoints()
+        points = vtk.vtkPoints()
 
         #### CREATE LINE CELLS ####
         # each (sub)member is further subdivided into line segments
-        lines = _get_vtk().vtkCellArray()
-        submembers: List[Tuple[Tuple[float, float], Member3D, _get_vtk().vtkLine]] = []
+        lines = vtk.vtkCellArray()
+        submembers: list[tuple[tuple[float, float], Member3D, vtk.vtkLine]] = []
         for member in self.model.members.values():
             if len(member.sub_members) == 0:
                 # The model has not been analyzed yet. Only add straight lines between the nodes
-                line = _get_vtk().vtkLine()
+                line = vtk.vtkLine()
                 line.SetObjectName(member.name)
                 line.GetPointIds().SetId(0, points.InsertNextPoint(member.i_node.X, member.i_node.Y, member.i_node.Z))
                 line.GetPointIds().SetId(1, points.InsertNextPoint(member.j_node.X, member.j_node.Y, member.j_node.Z))
@@ -208,53 +199,81 @@ class VTKWriter:
                             end,
                         )
 
-                        line = _get_vtk().vtkLine()
+                        line = vtk.vtkLine()
                         line.SetObjectName(member.name)
                         line.GetPointIds().SetId(0, points.InsertNextPoint(*p1))
                         line.GetPointIds().SetId(1, points.InsertNextPoint(*p2))
                         submembers.append(((start, end), subm, line))
                         lines.InsertNextCell(line)
 
-        ugrid_members = _get_vtk().vtkUnstructuredGrid()
+        ugrid_members = vtk.vtkUnstructuredGrid()
         ugrid_members.SetPoints(points)
-        ugrid_members.SetCells(_get_vtk().VTK_LINE, lines)
+        ugrid_members.SetCells(vtk.VTK_LINE, lines)
+
+        #### MEMBER RELEASES DATA ####
+        # Add member end releases as cell data
+        member_releases = vtk.vtkIntArray()
+        member_releases.SetName("End Releases")
+        member_releases.SetNumberOfComponents(12)  # 12 DOFs (Rx, Ry, Rz, Mx, My, Mz for each end)
+        
+        for i, name in enumerate(["DXi", "DYi", "DZi", "RXi", "RYi", "RZi", "DXj", "DYj", "DZj", "RXj", "RYj", "RZj"]):
+            member_releases.SetComponentName(i, name)
+        
+        cell_id = 0
+        for member in self.model.members.values():
+            if len(member.sub_members) == 0:
+                # Single uninformed element
+                member_releases.InsertTuple(cell_id, tuple(int(r) for r in member.Releases))
+                cell_id += 1
+            else:
+                # Member releases are defined once on the full member (i/j ends).
+                # They are NOT applied per sub-member segment. We only duplicate the
+                # same 12 release flags onto every exported line cell so the metadata is
+                # available regardless of which segment is selected in post-processing.
+                for subm in member.sub_members.values():
+                    n = 11  # Number of segments
+                    for _ in range(n - 1):
+                        member_releases.InsertTuple(cell_id, tuple(int(r) for r in member.Releases))
+                        cell_id += 1
+        
+        ugrid_members.GetCellData().AddArray(member_releases)
 
         #### MEMBER Data ####
         for combo in self.model.load_combos.keys():
             # Displacement
-            D_array_G = _get_vtk().vtkDoubleArray()
+            D_array_G = vtk.vtkDoubleArray()
             D_array_G.SetNumberOfComponents(3)
             D_array_G.SetName(f"Displacement D - {combo}")
 
-            D_array_lok = _get_vtk().vtkDoubleArray()
+            D_array_lok = vtk.vtkDoubleArray()
             D_array_lok.SetNumberOfComponents(3)
             D_array_lok.SetName(f"Displacement d - {combo}")
 
             # Moments
-            moment_G = _get_vtk().vtkDoubleArray()
+            moment_G = vtk.vtkDoubleArray()
             moment_G.SetNumberOfComponents(3)
             moment_G.SetName(f"Moments M - {combo}")
 
-            moment_lok = _get_vtk().vtkDoubleArray()
+            moment_lok = vtk.vtkDoubleArray()
             moment_lok.SetNumberOfComponents(3)
             moment_lok.SetName(f"Moments m - {combo}")
 
             # Forces
-            force_G = _get_vtk().vtkDoubleArray()
+            force_G = vtk.vtkDoubleArray()
             force_G.SetNumberOfComponents(3)
             force_G.SetName(f"Forces F - {combo}")
 
-            force_lok = _get_vtk().vtkDoubleArray()
+            force_lok = vtk.vtkDoubleArray()
             force_lok.SetNumberOfComponents(3)
             force_lok.SetName(f"Forces f - {combo}")
 
             # Bending Stress increase
             # Can be used with the Paraview Calculator Filter to get bending stresses at a given location by multiplying with the axial distance
-            sigma_b_G = _get_vtk().vtkDoubleArray()
+            sigma_b_G = vtk.vtkDoubleArray()
             sigma_b_G.SetNumberOfComponents(3)
             sigma_b_G.SetName(f"Sigma/r - {combo}")
 
-            sigma_b_lok = _get_vtk().vtkDoubleArray()
+            sigma_b_lok = vtk.vtkDoubleArray()
             sigma_b_lok.SetNumberOfComponents(3)
             sigma_b_lok.SetName(f"sigma/r - {combo}")
 
@@ -296,14 +315,14 @@ class VTKWriter:
             ugrid_members.GetPointData().AddArray(sigma_b_lok)
 
         # clean the data from duplicate points
-        cleaner = _get_vtk().vtkStaticCleanUnstructuredGrid()
+        cleaner = vtk.vtkStaticCleanUnstructuredGrid()
         cleaner.SetInputData(ugrid_members)
         cleaner.SetToleranceIsAbsolute(True)
         cleaner.SetAbsoluteTolerance(0.01)
         cleaner.Update()
         ugrid_members = cleaner.GetOutput()
 
-        member_writer = _get_vtk().vtkUnstructuredGridWriter()
+        member_writer = vtk.vtkUnstructuredGridWriter()
         member_writer.SetFileName(path)
         member_writer.SetInputData(ugrid_members)
         member_writer.Write()
@@ -343,16 +362,16 @@ class VTKWriter:
             7:(-1,0),
             8:(0,0),
         }
-        ugrid = _get_vtk().vtkUnstructuredGrid() # this holds all data and gets written to .vtk at the end
-        points = _get_vtk().vtkPoints() # this holds all Point data
-        quads = _get_vtk().vtkCellArray() # this holds all cell data. A cell is in this case the vtkBiQuadraticQuads
+        ugrid = vtk.vtkUnstructuredGrid() # this holds all data and gets written to .vtk at the end
+        points = vtk.vtkPoints() # this holds all Point data
+        quads = vtk.vtkCellArray() # this holds all cell data. A cell is in this case the vtkBiQuadraticQuads
 
         # keeps track of all vtk subquads for every Pynite Quad by name
-        quad_references: Dict[str, List[_get_vtk().vtkBiQuadraticQuad]] = {}
+        quad_references: dict[str, list[vtk.vtkBiQuadraticQuad]] = {}
 
         # this loops through every Pynite quad and creates 4 vtkBiQuadraticQuad elements and their point data
         for quad in self.model.quads.values():
-            quad_references[quad.name] = [_get_vtk().vtkBiQuadraticQuad() for i in range(4)]
+            quad_references[quad.name] = [vtk.vtkBiQuadraticQuad() for i in range(4)]
             # corner coordinates of the Pynite quad
             i_coords = np.array((quad.i_node.X, quad.i_node.Y, quad.i_node.Z))
             j_coords = np.array((quad.j_node.X, quad.j_node.Y, quad.j_node.Z))
@@ -381,34 +400,34 @@ class VTKWriter:
         for combo in self.model.load_combos.keys():
             # firstly, instantiate all data arrays for every load combo
             # Displacement Data
-            D = _get_vtk().vtkDoubleArray()
+            D = vtk.vtkDoubleArray()
             D.SetName(f"Displacement - {combo}")
             D.SetNumberOfComponents(3)
 
             # Membrane Data
-            membrane_loc = _get_vtk().vtkDoubleArray()
+            membrane_loc = vtk.vtkDoubleArray()
             membrane_loc.SetName(f"Membrane Stresses sigma - {combo}")
             membrane_loc.SetNumberOfComponents(3)
             
-            membrane_glob = _get_vtk().vtkDoubleArray()
+            membrane_glob = vtk.vtkDoubleArray()
             membrane_glob.SetName(f"Membrane Stresses Sigma - {combo}")
             membrane_glob.SetNumberOfComponents(3)
 
             # Moment Data
-            moments_loc = _get_vtk().vtkDoubleArray()
+            moments_loc = vtk.vtkDoubleArray()
             moments_loc.SetName(f"Moments m - {combo}")
             moments_loc.SetNumberOfComponents(3)
 
-            moments_glob = _get_vtk().vtkDoubleArray()
+            moments_glob = vtk.vtkDoubleArray()
             moments_glob.SetName(f"Moments M - {combo}")
             moments_glob.SetNumberOfComponents(3)
 
             # SHEAR Data
-            shear_loc = _get_vtk().vtkDoubleArray()
+            shear_loc = vtk.vtkDoubleArray()
             shear_loc.SetName(f"Forces f - {combo}")
             shear_loc.SetNumberOfComponents(3)
 
-            shear_glob = _get_vtk().vtkDoubleArray()
+            shear_glob = vtk.vtkDoubleArray()
             shear_glob.SetName(f"Forces F - {combo}")
             shear_glob.SetNumberOfComponents(3)
 
@@ -485,10 +504,10 @@ class VTKWriter:
 
 
         ugrid.SetPoints(points)
-        ugrid.SetCells(_get_vtk().VTK_BIQUADRATIC_QUAD, quads)
+        ugrid.SetCells(vtk.VTK_BIQUADRATIC_QUAD, quads)
 
         # clean the data from duplicate points
-        cleaner = _get_vtk().vtkStaticCleanUnstructuredGrid()
+        cleaner = vtk.vtkStaticCleanUnstructuredGrid()
         cleaner.SetInputData(ugrid)
         cleaner.SetToleranceIsAbsolute(True)
         cleaner.SetAbsoluteTolerance(0.01)
@@ -496,7 +515,7 @@ class VTKWriter:
         ugrid = cleaner.GetOutput()
 
         #### WRITE DATA TO DISK ####
-        quads_writer = _get_vtk().vtkUnstructuredGridWriter()
+        quads_writer = vtk.vtkUnstructuredGridWriter()
         quads_writer.SetFileName(path)
         quads_writer.SetInputData(ugrid)
         quads_writer.Write()

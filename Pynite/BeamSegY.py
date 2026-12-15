@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 BeamSegY - Y-direction beam segment with vectorized operations.
 
@@ -6,7 +5,6 @@ Inherits from BeamSegZ but overrides moment, slope, and deflection methods
 for the opposite sign convention used in the local y-axis bending.
 """
 from __future__ import annotations
-from typing import Union
 
 import numpy as np
 from numpy import ndarray
@@ -21,7 +19,10 @@ class BeamSegY(BeamSegZ):
     Inherits __slots__ and base methods from BeamSegZ.
     """
 
-    def moment(self, x: Union[float, ndarray], P_delta: bool = False) -> Union[float, ndarray]:
+    def __repr__(self) -> str:
+        return f"BeamSegY(x1={self.x1}, x2={self.x2})"
+
+    def moment(self, x: float | ndarray, P_delta: bool = False) -> float | ndarray:
         """
         Returns the moment at location(s) on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -42,7 +43,7 @@ class BeamSegY(BeamSegZ):
         M1 = self.M1
         w1 = self.w1
         w2 = self.w2
-        L = self.Length()
+        L = self.length()
 
         # M = -M1 - V1*x - w1*x^2/2 - x^3*(-w1+w2)/(6L)
         x2 = x * x
@@ -52,12 +53,12 @@ class BeamSegY(BeamSegZ):
         if P_delta:
             P1 = self.P1
             delta1 = self.delta1
-            delta = self.deflection(x, P_delta=False)  # Avoid recursion
+            delta = self.deflection(x, P_delta)
             M = M + P1*(delta - delta1)
 
         return M
 
-    def slope(self, x: Union[float, ndarray], P_delta: bool = False) -> Union[float, ndarray]:
+    def slope(self, x: float | ndarray, P_delta: bool = False) -> float | ndarray:
         """
         Returns the slope of the elastic curve at location(s) along the segment.
         Vectorized: accepts scalar or numpy array.
@@ -79,7 +80,7 @@ class BeamSegY(BeamSegZ):
         w1 = self.w1
         w2 = self.w2
         theta_1 = self.theta1
-        L = self.Length()
+        L = self.length()
         EI = self.EI
 
         x2 = x * x
@@ -94,7 +95,7 @@ class BeamSegY(BeamSegZ):
         else:
             return theta_1 + (-V1*x2/2 - w1*x3/6 + x*(-M1) + x4*(w1 - w2)/(24*L))/EI
 
-    def deflection(self, x: Union[float, ndarray], P_delta: bool = False) -> Union[float, ndarray]:
+    def deflection(self, x: float | ndarray, P_delta: bool = False) -> float | ndarray:
         """
         Returns the deflection at location(s) on the segment.
         Vectorized: accepts scalar or numpy array.
@@ -118,7 +119,7 @@ class BeamSegY(BeamSegZ):
         w2 = self.w2
         theta_1 = self.theta1
         delta_1 = self.delta1
-        L = self.Length()
+        L = self.length()
         EI = self.EI
 
         x2 = x * x
@@ -142,7 +143,7 @@ class BeamSegY(BeamSegZ):
         w1 = self.w1
         w2 = self.w2
         V1 = self.V1
-        L = self.Length()
+        L = self.length()
 
         # Find the quadratic equation parameters (opposite sign for y-bending)
         a = (w2-w1)/(2*L)
@@ -180,7 +181,7 @@ class BeamSegY(BeamSegZ):
         w1 = self.w1
         w2 = self.w2
         V1 = self.V1
-        L = self.Length()
+        L = self.length()
 
         # Find the quadratic equation parameters (opposite sign for y-bending)
         a = (w2-w1)/(2*L)

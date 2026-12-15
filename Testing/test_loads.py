@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 MIT License
 
@@ -6,7 +5,8 @@ Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
 import unittest
-from Pynite import FEModel3D, Section
+import pytest
+from Pynite import FEModel3D
 import sys
 from io import StringIO
 
@@ -109,3 +109,90 @@ class TestLoads(unittest.TestCase):
             with self.subTest(node=node_name):
                 rxn = Beam.nodes[node_name].RxnFX['Combo 1']
                 self.assertAlmostEqual(rxn/-25.0, 1.0, 2)
+
+    def test_dist_load_zero_length_rejected(self):
+        '''
+        Tests that a ValueError is raised when a distributed load's start and
+        end locations coincide, since this would divide by zero during
+        member segmentation.
+        '''
+        model = FEModel3D()
+        model.add_node('N1', 0, 0, 0)
+        model.add_node('N2', 10, 0, 0)
+        model.add_material('Steel', 29000*144, 11200*144, 0.3, 0.490)
+        model.add_section('Section', 10/12**2, 23.3/12**4, 340/12**4, 0.569/12**4)
+        model.add_member('M1', 'N1', 'N2', 'Steel', 'Section')
+
+        with self.assertRaises(ValueError):
+            model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=5.0, x2=5.0)
+
+        # A load with a reversed interval should also be rejected
+        with self.assertRaises(ValueError):
+            model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=6.0, x2=5.0)
+
+        # A valid load should still be accepted
+        try:
+            model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=2.0, x2=8.0)
+        except ValueError:
+            self.fail("add_member_dist_load raised ValueError unexpectedly for a valid interval.")
+
+    def test_load_cases_include_shear_wall_helper_loads(self):
+
+        model = FEModel3D()
+        model.add_material('Concrete', 3600*144, 1500*144, 0.17, 0.150)
+
+        model.add_shear_wall('SW1', mesh_size=2, length=12, height=10, thickness=1, material_name='Concrete')
+        model.shear_walls['SW1'].add_shear('Level 1', 100, case='SW_Lateral')
+        model.shear_walls['SW1'].add_axial('Level 1', 50, case='SW_Axial')
+
+        self.assertIn('SW_Lateral', model.load_cases)
+        self.assertIn('SW_Axial', model.load_cases)
+
+    def test_load_cases_include_mat_foundation_helper_loads(self):
+
+        model = FEModel3D()
+        model.add_material('Concrete', 3600*144, 1500*144, 0.17, 0.150)
+
+        model.add_mat_foundation('MAT1', mesh_size=2, length_X=20, length_Z=20,
+                                 thickness=1, material_name='Concrete', ks=100)
+        model.mats['MAT1'].add_mat_pt_load([5, 5], 'FY', -25, case='MAT_Point')
+
+        self.assertIn('MAT_Point', model.load_cases)
+
+
+@pytest.mark.parametrize('generated', [False, True])
+@pytest.mark.parametrize('helper_type', ['wall', 'mat'])
+def test_delete_loads_clears_helper_loads(helper_type, generated):
+    model = FEModel3D()
+    model.add_material('Concrete', 3605, 1440, 0.17, 0.145)
+    if helper_type == 'wall':
+        model.add_shear_wall('Wall', 1, 2, 2, 0.25, 'Concrete')
+        helper = model.shear_walls['Wall']
+        helper.add_story('Roof', 2)
+        helper.add_support()
+        helper.add_shear('Roof', 10, case='Old')
+        helper.add_axial('Roof', 20, case='Old')
+    else:
+        model.add_mat_foundation('Mat', 1, 2, 2, 0.25, 'Concrete', 100,
+                                 x_control=[], y_control=[])
+        helper = model.mats['Mat']
+        helper.add_mat_pt_load([1, 1], 'FY', -20, case='Old')
+    if generated:
+        helper.generate()
+
+    model.delete_loads()
+    assert model.load_cases == []
+    helper.generate()
+    assert all(not node.NodeLoads for node in model.nodes.values())
+
+    if helper_type == 'wall':
+        helper.add_shear('Roof', 7, case='New')
+        helper.add_axial('Roof', 11, case='New')
+    else:
+        helper.add_mat_pt_load([1, 1], 'FY', -11, case='New')
+    helper.generate()
+    assert model.load_cases == ['New']
+    for direction, expected in [('FX', 7 if helper_type == 'wall' else 0), ('FY', -11)]:
+        total = sum(load[1] for node in model.nodes.values()
+                    for load in node.NodeLoads if load[0] == direction)
+        assert total == pytest.approx(expected)

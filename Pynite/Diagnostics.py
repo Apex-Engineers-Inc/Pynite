@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Comprehensive Model Diagnostics for Pynite
 
@@ -13,16 +12,13 @@ it provides specific, actionable diagnostics explaining:
 Created for Pynite - A 3D Structural Engineering Finite Element Library
 """
 from __future__ import annotations
-from typing import TYPE_CHECKING, Dict, List, Set, Tuple, Optional, NamedTuple
+from typing import TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import defaultdict
 
 if TYPE_CHECKING:
     from Pynite.FEModel3D import FEModel3D
-    from Pynite.Node3D import Node3D
-    from Pynite.Member3D import Member3D
-    from Pynite.PhysMember import PhysMember
     from numpy import float64
     from numpy.typing import NDArray
 
@@ -52,10 +48,10 @@ class DiagnosticIssue:
     category: IssueCategory
     title: str
     description: str
-    affected_entities: List[str] = field(default_factory=list)
-    suggestions: List[str] = field(default_factory=list)
+    affected_entities: list[str] = field(default_factory=list)
+    suggestions: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict:
+    def to_dict(self) -> dict:
         """Return a plain dict for app consumption.
 
         Example::
@@ -127,8 +123,8 @@ class UnionFind:
     """
 
     def __init__(self):
-        self.parent: Dict[str, str] = {}
-        self.rank: Dict[str, int] = {}
+        self.parent: dict[str, str] = {}
+        self.rank: dict[str, int] = {}
 
     def find(self, x: str) -> str:
         """Find the root of the set containing x with path compression."""
@@ -159,9 +155,9 @@ class UnionFind:
         """Check if x and y are in the same connected component."""
         return self.find(x) == self.find(y)
 
-    def get_components(self) -> Dict[str, Set[str]]:
+    def get_components(self) -> dict[str, set[str]]:
         """Return all connected components as a dict of root -> set of members."""
-        components: Dict[str, Set[str]] = defaultdict(set)
+        components: dict[str, set[str]] = defaultdict(set)
         for node in self.parent:
             root = self.find(node)
             components[root].add(node)
@@ -172,29 +168,29 @@ class UnionFind:
 class ConnectivityInfo:
     """Information about model connectivity."""
     num_components: int
-    components: List[Set[str]]  # List of sets of node names
-    floating_nodes: Set[str]     # Nodes not connected to any element
-    component_supports: List[int]  # Number of supported DOFs per component
-    supported_components: List[bool]  # Whether each component has supports
+    components: list[set[str]]  # List of sets of node names
+    floating_nodes: set[str]     # Nodes not connected to any element
+    component_supports: list[int]  # Number of supported DOFs per component
+    supported_components: list[bool]  # Whether each component has supports
 
 
 @dataclass
 class SupportInfo:
     """Information about model supports."""
     total_supported_dofs: int
-    translation_dofs: Dict[str, int]  # X, Y, Z -> count
-    rotation_dofs: Dict[str, int]     # RX, RY, RZ -> count
-    supported_nodes: List[str]
-    rigid_body_modes: List[str]       # List of unrestrained rigid body modes
+    translation_dofs: dict[str, int]  # X, Y, Z -> count
+    rotation_dofs: dict[str, int]     # RX, RY, RZ -> count
+    supported_nodes: list[str]
+    rigid_body_modes: list[str]       # List of unrestrained rigid body modes
 
 
 @dataclass
 class DiagnosticReport:
     """Complete diagnostic report for a model."""
-    issues: List[DiagnosticIssue] = field(default_factory=list)
-    connectivity: Optional[ConnectivityInfo] = None
-    supports: Optional[SupportInfo] = None
-    model_summary: Dict = field(default_factory=dict)
+    issues: list[DiagnosticIssue] = field(default_factory=list)
+    connectivity: ConnectivityInfo | None = None
+    supports: SupportInfo | None = None
+    model_summary: dict = field(default_factory=dict)
 
     @property
     def has_errors(self) -> bool:
@@ -206,7 +202,7 @@ class DiagnosticReport:
         """Check if there are any warning-level issues."""
         return any(issue.severity == IssueSeverity.WARNING for issue in self.issues)
 
-    def to_dict_list(self, include_info: bool = False) -> List[Dict]:
+    def to_dict_list(self, include_info: bool = False) -> list[dict]:
         """Return issues as a list of plain dicts for app consumption.
 
         Each dict contains 'severity', 'category', 'title', 'description',
@@ -349,12 +345,12 @@ class ModelDiagnostics:
         print(report.format())
     """
 
-    def __init__(self, model: 'FEModel3D'):
+    def __init__(self, model: FEModel3D):
         self.model = model
-        self.issues: List[DiagnosticIssue] = []
-        self._connectivity: Optional[ConnectivityInfo] = None
-        self._supports: Optional[SupportInfo] = None
-        self._geometric_rotation_restraint: Dict[str, bool] = {}
+        self.issues: list[DiagnosticIssue] = []
+        self._connectivity: ConnectivityInfo | None = None
+        self._supports: SupportInfo | None = None
+        self._geometric_rotation_restraint: dict[str, bool] = {}
 
     def run_full_diagnosis(self) -> DiagnosticReport:
         """
@@ -390,7 +386,7 @@ class ModelDiagnostics:
 
         return report
 
-    def _get_model_summary(self) -> Dict:
+    def _get_model_summary(self) -> dict:
         """Get a summary of the model's contents."""
         return {
             "Nodes": len(self.model.nodes),
@@ -445,7 +441,7 @@ class ModelDiagnostics:
             return
 
         uf = UnionFind()
-        connected_nodes: Set[str] = set()
+        connected_nodes: set[str] = set()
 
         # Add all nodes to Union-Find
         for node_name in self.model.nodes:
@@ -592,7 +588,7 @@ class ModelDiagnostics:
         """
         translation_dofs = {'X': 0, 'Y': 0, 'Z': 0}
         rotation_dofs = {'RX': 0, 'RY': 0, 'RZ': 0}
-        supported_nodes: List[str] = []
+        supported_nodes: list[str] = []
         total_dofs = 0
 
         for node in self.model.nodes.values():
@@ -767,8 +763,8 @@ class ModelDiagnostics:
         an unstable configuration.
         """
         # Check each node for mechanism potential
-        node_releases: Dict[str, List[Tuple[str, str]]] = defaultdict(list)  # node -> [(member, release_type), ...]
-        axial_both_ends: List[str] = []  # members with axial release at both ends
+        node_releases: dict[str, list[tuple[str, str]]] = defaultdict(list)  # node -> [(member, release_type), ...]
+        axial_both_ends: list[str] = []  # members with axial release at both ends
 
         for member in self.model.members.values():
             releases = member.Releases
@@ -903,7 +899,7 @@ class ModelDiagnostics:
                 ]
             ))
 
-    def _get_connected_members(self, node_name: str) -> List[str]:
+    def _get_connected_members(self, node_name: str) -> list[str]:
         """Get list of member names connected to a node."""
         connected = []
         for member in self.model.members.values():
@@ -954,7 +950,7 @@ class ModelDiagnostics:
                 ))
 
         # Check for duplicate nodes (same coordinates)
-        node_locations: Dict[Tuple[float, float, float], List[str]] = defaultdict(list)
+        node_locations: dict[tuple[float, float, float], list[str]] = defaultdict(list)
         for node in self.model.nodes.values():
             # Round to avoid floating point comparison issues
             loc = (round(node.X, 6), round(node.Y, 6), round(node.Z, 6))
@@ -1103,7 +1099,7 @@ class ModelDiagnostics:
         positives for legitimate cantilever ends.
         """
         # Build node connectivity map
-        node_connections: Dict[str, List[str]] = defaultdict(list)
+        node_connections: dict[str, list[str]] = defaultdict(list)
 
         for member_name, member in self.model.members.items():
             if hasattr(member, 'sub_members') and member.sub_members:
@@ -1276,7 +1272,7 @@ class ModelDiagnostics:
         return max(all_coords) if all_coords else 1.0
 
 
-def diagnose_instability(model: 'FEModel3D', K: 'NDArray[float64]' = None) -> str:
+def diagnose_instability(model: FEModel3D, K: NDArray[float64] = None) -> str:
     """
     Convenience function to diagnose why a model might be unstable.
 
@@ -1295,7 +1291,7 @@ def diagnose_instability(model: 'FEModel3D', K: 'NDArray[float64]' = None) -> st
     return report.format(verbose=True)
 
 
-def get_connectivity_summary(model: 'FEModel3D') -> str:
+def get_connectivity_summary(model: FEModel3D) -> str:
     """
     Get a summary of the model's structural connectivity.
 
@@ -1331,7 +1327,7 @@ def get_connectivity_summary(model: 'FEModel3D') -> str:
     return "\n".join(lines)
 
 
-def get_connectivity_graph(model: 'FEModel3D', format: str = 'text') -> str:
+def get_connectivity_graph(model: FEModel3D, format: str = 'text') -> str:
     """
     Generate a graph representation of the model's node-member connectivity.
 
@@ -1357,8 +1353,8 @@ def get_connectivity_graph(model: 'FEModel3D', format: str = 'text') -> str:
     from collections import defaultdict
 
     # Build adjacency data
-    node_to_elements: Dict[str, List[str]] = defaultdict(list)
-    element_to_nodes: Dict[str, List[str]] = {}
+    node_to_elements: dict[str, list[str]] = defaultdict(list)
+    element_to_nodes: dict[str, list[str]] = {}
 
     # Collect member connections
     for name, member in model.members.items():
@@ -1410,12 +1406,12 @@ def get_connectivity_graph(model: 'FEModel3D', format: str = 'text') -> str:
                                    supported_nodes, floating_nodes, singly_connected)
 
 
-def _format_text_graph(model: 'FEModel3D',
-                        node_to_elements: Dict[str, List[str]],
-                        element_to_nodes: Dict[str, List[str]],
-                        supported_nodes: Set[str],
-                        floating_nodes: Set[str],
-                        singly_connected: Set[str]) -> str:
+def _format_text_graph(model: FEModel3D,
+                        node_to_elements: dict[str, list[str]],
+                        element_to_nodes: dict[str, list[str]],
+                        supported_nodes: set[str],
+                        floating_nodes: set[str],
+                        singly_connected: set[str]) -> str:
     """Format connectivity as readable text."""
     lines = []
     lines.append("=" * 60)
@@ -1476,12 +1472,12 @@ def _format_text_graph(model: 'FEModel3D',
     return "\n".join(lines)
 
 
-def _format_dot_graph(model: 'FEModel3D',
-                       node_to_elements: Dict[str, List[str]],
-                       element_to_nodes: Dict[str, List[str]],
-                       supported_nodes: Set[str],
-                       floating_nodes: Set[str],
-                       singly_connected: Set[str]) -> str:
+def _format_dot_graph(model: FEModel3D,
+                       node_to_elements: dict[str, list[str]],
+                       element_to_nodes: dict[str, list[str]],
+                       supported_nodes: set[str],
+                       floating_nodes: set[str],
+                       singly_connected: set[str]) -> str:
     """Format connectivity as Graphviz DOT format."""
     lines = []
     lines.append("graph model {")
