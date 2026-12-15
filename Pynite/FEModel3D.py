@@ -23,6 +23,7 @@ from Pynite.Mesh import Mesh, RectangleMesh, AnnulusMesh, FrustrumMesh, Cylinder
 from Pynite.ShearWall import ShearWall
 from Pynite.MatFoundation import MatFoundation
 from Pynite import Analysis
+from Pynite.MemberBatch import MemberBatch, member_forces
 from Pynite.ParallelUtils import is_free_threaded, get_optimal_worker_count, superlu_solve_is_thread_safe
 
 if TYPE_CHECKING:
@@ -2389,7 +2390,88 @@ class FEModel3D:
         else:
             raise error
 
-    def analyze_linear(self, log: bool = False, check_stability: bool = True, check_statics: bool = False, sparse: bool = True, combo_tags: list[str] | None = None) -> None:
+    def _batched_Ke(self, batch: MemberBatch) -> Any:
+        """The global elastic stiffness matrix, as `Ke` gives for a model of members and nodal springs.
+
+        :param batch: The stiffness and loads of every sub-member in the model
+        :return: The stiffness matrix as a scipy sparse matrix
+        """
+
+        # Active nodal springs go on the diagonal
+        spring = self._nodal_spring_stiffness()
+        n = len(spring)
+        diagonal = np.arange(n)
+
+        # Members
+        row, col, data = batch.K_coo()
+
+        # Terms at the same location are summed
+        return sp.sparse.coo_matrix(
+            (np.concatenate([data, spring]), (np.concatenate([row, diagonal]), np.concatenate([col, diagonal]))),
+            shape=(n, n))
+
+    def _nodal_spring_stiffness(self) -> NDArray[float64]:
+        """Stiffness of the active nodal spring support at each degree of freedom, 0 where there is none."""
+        springs = [getattr(node, 'spring_' + dof) for node in self.nodes.values()
+                   for dof in ('DX', 'DY', 'DZ', 'RX', 'RY', 'RZ')]
+        return np.array([float(spring[0]) if spring[0] is not None and spring[2] else 0.0 for spring in springs])
+
+    def _solve_batched(self, batch: MemberBatch, Ke: Any, K11: Any, K11_factored: Any, K12: Any, D2: NDArray[float64], D1_indices: list[int], D2_indices: list[int], combo_list: list[LoadCombo], sparse: bool, check_stability: bool) -> None:
+        """Solves every load combination at once, and stores the nodal displacements and reactions.
+
+        Does the work of `_solve_combo_linear_worker`, `Analysis._store_displacements` and
+        `Analysis._calc_reactions`, with one column per load combination instead of a loop.
+        """
+
+        combo_names = [combo.name for combo in combo_list]
+
+        # Assemble the nodal loads and fixed end reactions (degrees of freedom, combos)
+        P = np.hstack([self.P(combo_name) for combo_name in combo_names])
+        FER = batch.FER(combo_names)
+
+        # Start with the known displacements, then solve for the unknown ones
+        D = np.zeros_like(P)
+        D[D2_indices] = D2
+        if D1_indices:
+            rhs = (P - FER)[D1_indices] - K12 @ D2
+            D1 = K11_factored.solve(rhs) if sparse else _lu_solve_shared(K11_factored, rhs)
+
+            # Check each combo the same way `_solve_combo_linear_worker` does
+            finite = np.isfinite(D1).all(axis=0)
+            if not finite.all():
+                combo_name = combo_names[int(np.argmin(finite))]
+                self._handle_solve_error(ValueError(f"Solution for combo '{combo_name}' contains NaN or Inf values - matrix is singular"), combo_name)
+            if check_stability:
+                rhs_norm = np.linalg.norm(rhs, axis=0)
+                residual = np.linalg.norm(K11 @ D1 - rhs, axis=0)
+                unstable = np.where(rhs_norm > 0, residual > 1e-6*rhs_norm, np.linalg.norm(D1, axis=0) > 1e-6)
+                if unstable.any():
+                    combo_name = combo_names[int(np.argmax(unstable))]
+                    self._handle_solve_error(ValueError(f"Solution for combo '{combo_name}' does not satisfy equilibrium - matrix is singular"), combo_name)
+            D[D1_indices] = D1
+
+        # A support's reaction is whatever the members need there beyond the load applied to the node.
+        # A spring's reaction comes from its displacement, whether or not the node is supported too.
+        spring_force = self._nodal_spring_stiffness()[:, None]*D
+        supported = np.array([getattr(node, 'support_' + dof) for node in self.nodes.values()
+                              for dof in ('DX', 'DY', 'DZ', 'RX', 'RY', 'RZ')], dtype=bool)
+        member_force = Ke @ D - spring_force + FER
+        Rxn = np.where(supported[:, None], member_force - P, 0.0) - spring_force
+
+        # Store the results in the model and in each node
+        for i, combo_name in enumerate(combo_names):
+            self._D[combo_name] = D[:, [i]]
+        for values, names in ((D, ('DX', 'DY', 'DZ', 'RX', 'RY', 'RZ')),
+                              (Rxn, ('RxnFX', 'RxnFY', 'RxnFZ', 'RxnMX', 'RxnMY', 'RxnMZ'))):
+            for i, node in enumerate(self.nodes.values()):
+                for j, name in enumerate(names):
+                    getattr(node, name).update(zip(combo_names, values[i*6 + j]))
+
+        # Physical members keep their own results cache. Their sub-members are new, so theirs are empty.
+        for phys_member in self.members.values():
+            phys_member._clear_results_cache()
+
+    def analyze_linear(self, log: bool = False, check_stability: bool = True, check_statics: bool = False, sparse: bool = True, combo_tags: list[str] | None = None, batched: bool = False) -> None:
         """Performs first-order static analysis. This analysis procedure is much faster since it only assembles the global stiffness matrix once, rather than once for each load combination. It is not appropriate when non-linear behavior such as tension/compression only analysis or P-Delta analysis are required.
 
         On Python 3.14t (free-threaded build), this method automatically uses parallel processing
@@ -2412,6 +2494,8 @@ class FEModel3D:
         :type sparse: bool, optional
         :param combo_tags: Optional list of load combination tags to filter which combinations are analyzed. If None, all combinations are analyzed.
         :type combo_tags: list, optional
+        :param batched: When set to True, assembles and solves all the members and load combinations together as arrays, instead of one at a time. Results are the same to within round-off, and come much faster on models with many members. Models with springs, plates or quads are solved the standard way regardless. Defaults to False.
+        :type batched: bool, optional
         :raises Exception: Occurs when a singular stiffness matrix is found. This indicates an unstable structure has been modeled.
         """
 
@@ -2433,7 +2517,16 @@ class FEModel3D:
         # Get the partitioned global stiffness matrix K11, K12, K21, K22
         # Note that for linear analysis the stiffness matrix can be obtained for any load combination, as it's the same for all of them
         combo_name = list(self.load_combos.keys())[0]
-        if sparse == True:
+
+        # Only members and nodal springs have array versions. Other elements need the standard code.
+        batch = None
+        if batched and self.members and not (self.springs or self.plates or self.quads):
+            batch = MemberBatch(self, list(Analysis._sub_members(self)))
+            Ke = self._batched_Ke(batch).tocsr()
+            if check_stability:
+                Analysis._check_stability(self, Ke, log)
+            K11, K12, K21, K22 = Analysis._partition(self, Ke if sparse else Ke.toarray(), D1_indices, D2_indices)
+        elif sparse == True:
             K11, K12, K21, K22 = Analysis._partition(self, self.Ke(combo_name, log, check_stability, sparse).tocsr(), D1_indices, D2_indices)
         else:
             K11, K12, K21, K22 = Analysis._partition(self, self.Ke(combo_name, log, check_stability, sparse), D1_indices, D2_indices)
@@ -2489,11 +2582,14 @@ class FEModel3D:
         # per thread) gets nothing from a second pool per model. Each per-model pool adds threads, and
         # numpy's small-array allocations don't scale across threads, so nesting measured 2-7x slower
         # than solving the combos sequentially. On its own, a model gains 6-27% from the pool.
-        use_parallel = (is_free_threaded() and len(combo_list) >= 4
+        use_parallel = (batch is None and is_free_threaded() and len(combo_list) >= 4
                         and threading.current_thread() is threading.main_thread()
                         and (not sparse or superlu_solve_is_thread_safe()))
 
-        if use_parallel:
+        if batch is not None:
+            # Solve all the combinations at once, reactions included
+            self._solve_batched(batch, Ke, K11, K11_factored, K12, D2, D1_indices, D2_indices, combo_list, sparse, check_stability)
+        elif use_parallel:
             # Parallel execution using ThreadPoolExecutor (free-threaded Python only)
             from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -2539,7 +2635,8 @@ class FEModel3D:
                     self._handle_solve_error(e, combo.name, log)
 
         # Calculate reactions
-        Analysis._calc_reactions(self, log, combo_tags)
+        if batch is None:
+            Analysis._calc_reactions(self, log, combo_tags)
 
         if log:
             print('')
@@ -3294,7 +3391,9 @@ class FEModel3D:
         include_shear: bool = True,
         include_moment: bool = True,
         include_axial: bool = True,
-        include_torque: bool = True
+        include_torque: bool = True,
+        batched: bool = False,
+        x_arrays: dict[str, NDArray[float64]] | None = None
     ) -> dict[str, dict[str, NDArray[float64]]]:
         """
         Extract internal forces for multiple members using batched matrix operations.
@@ -3319,6 +3418,17 @@ class FEModel3D:
             Include axial forces in output (default: True).
         include_torque : bool, optional
             Include torsion in output (default: True).
+        batched : bool, optional
+            Evaluate all the members and combos together as arrays, instead of one at a time
+            (default: False). Much faster on models with many members. Results match the standard
+            ones to within round-off, except exactly at the far end of a member that has a point
+            load at that end. There, the standard result may or may not include that load, depending
+            on how the member's length rounds. The batched result never does: it is the force just
+            inside the end. Only `analyze_linear` results are batched. After any other analysis the
+            standard code is used.
+        x_arrays : Dict[str, NDArray[float64]] | None, optional
+            Positions along each member to report, by member name, in ascending order. Members that
+            aren't listed get `n_points` evenly spaced positions.
 
         Returns
         -------
@@ -3357,6 +3467,20 @@ class FEModel3D:
         if member_names is None:
             member_names = list(self.members.keys())
 
+        if x_arrays is None:
+            x_arrays = {}
+
+        # Evaluate everything at once if asked to
+        if batched and combo_names and self.solution == 'Linear':
+            positions = {}
+            for name in member_names:
+                L = self.members[name].L()
+                x = np.asarray(x_arrays[name], dtype=float) if name in x_arrays else linspace(0, L, n_points)
+                if np.any(x < 0) or np.any(x > L):
+                    raise ValueError(f"All x values must be in the range 0 to {L}")
+                positions[name] = x
+            return member_forces(self, combo_names, positions)
+
         n_combos = len(combo_names)
         results: dict[str, dict[str, NDArray[float64]]] = {}
 
@@ -3369,6 +3493,11 @@ class FEModel3D:
 
         for name in member_names:
             member = self.members[name]
+
+            # The grouped code below only does evenly spaced positions
+            if name in x_arrays:
+                results[name] = member.get_all_forces_array(combo_names, x_array=x_arrays[name])
+                continue
 
             # Check if member can use fast path
             if not use_fast_path or not member._can_use_fast_path():
@@ -3629,7 +3758,8 @@ class FEModel3D:
         self,
         combo_names: list[str] | None = None,
         member_names: list[str] | None = None,
-        n_points: int = 20
+        n_points: int = 20,
+        batched: bool = False
     ) -> dict[str, list[str] | NDArray[float64]]:
         """
         Extract internal forces for all members as stacked 3D arrays.
@@ -3645,6 +3775,8 @@ class FEModel3D:
             List of member names. If None, uses all members.
         n_points : int, optional
             Number of points along each member (default: 20).
+        batched : bool, optional
+            Evaluate all the members together as arrays (default: False). See `get_all_member_forces`.
 
         Returns
         -------
@@ -3690,7 +3822,7 @@ class FEModel3D:
         n_combos = len(combo_names)
 
         # Get per-member results
-        forces_dict = self.get_all_member_forces(combo_names, member_names, n_points)
+        forces_dict = self.get_all_member_forces(combo_names, member_names, n_points, batched=batched)
 
         # Pre-allocate output arrays
         x_all = empty((n_members, n_points))

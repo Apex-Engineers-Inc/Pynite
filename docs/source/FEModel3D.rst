@@ -110,7 +110,7 @@ Load combinations
 Analysis options
 ----------------
 
-- Linear elastic: ``analyze_linear(log=False, check_stability=True, check_statics=False, sparse=True, combo_tags=None)``
+- Linear elastic: ``analyze_linear(log=False, check_stability=True, check_statics=False, sparse=True, combo_tags=None, batched=False)``
 - General elastic with tension/compression-only iteration and optional load stepping: ``analyze(log=False, check_stability=True, check_statics=False, max_iter=30, sparse=True, combo_tags=None, spring_tolerance=0, member_tolerance=0, num_steps=1)``
 - P-Delta geometric nonlinearity: ``analyze_PDelta(log=False, check_stability=True, max_iter=30, sparse=True, combo_tags=None)``
 

@@ -23,6 +23,15 @@ Linear Analysis
 
 Linear analysis can be performed by using the ``FEModel3D.analyze_linear()`` method. This method of analysis is very fast, but is limited to models without nonlinear features such as tension-only or compression-only elements and supports, or P-:math:`\Delta` effects. This method only needs to assemble the stiffness matrix once because it uses analytical superposition of forces to generate load combinations. Superposition requires a linear model.
 
+For models with many members and load combinations, pass ``batched=True`` to assemble and solve everything together as arrays, and to extract member results the same way. The results are the same as the standard ones to within round-off, and ``batched`` is off by default. Models with springs, plates or quads are solved the standard way regardless, and after a non-linear solution (such as P-:math:`\Delta`) member results are extracted the standard way. The one difference is at the far end of a member (x = L) that has a point load exactly there. The standard result may or may not include that load, depending on how the member's length rounds, while the batched result never does: it is the force just inside the end.
+
+.. code-block:: python
+
+    model.analyze_linear(batched=True)
+
+    # Report member 'M1' at the given positions. Other members get 20 evenly spaced points.
+    forces = model.get_all_member_forces(batched=True, x_arrays={'M1': np.array([0, 24, 48, 72])})
+
 P-:math:`\Delta` Analysis
 =========================
 
