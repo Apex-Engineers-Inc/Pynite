@@ -650,7 +650,6 @@ class TestContinuousBeams:
         # Analytical solutions (magnitudes)
         w_abs = abs(w)
         M_middle_support_mag = w_abs * L**2 / 8  # Moment magnitude at interior support
-        M_max_span_mag = 9 * w_abs * L**2 / 128  # Max moment in span (away from support)
         R_end = 3 * w_abs * L / 8  # Reactions at end supports
 
         # Test first span (M1)
@@ -674,8 +673,6 @@ class TestContinuousBeams:
 
         # Verify max span moment has opposite sign from support moment (sagging vs hogging)
         moment_array = bulk_results1['Mz'][0, :]
-        max_idx = np.argmax(np.abs(moment_array[:-5]))  # Exclude near-support points
-        min_idx = np.argmin(moment_array)
         # Moment should change sign between mid-span and support
         assert moment_array[0] * moment_array[-1] < 0 or abs(moment_array[0]) < 0.1, \
             "Moment should change sign along span (sagging in middle, hogging at support)"
@@ -954,7 +951,6 @@ class TestContinuousBeams:
         w_abs = abs(w)
         M_fixed_end_mag = w_abs * L**2 / 8
         R_pinned = 3 * w_abs * L / 8
-        M_span_max_mag = 9 * w_abs * L**2 / 128
 
         member = model.members['M1']
         n_points = 41

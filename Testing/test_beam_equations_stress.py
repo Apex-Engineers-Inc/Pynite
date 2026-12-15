@@ -69,7 +69,6 @@ class TestSimplySupportedBeams:
         member = model.members['M1']
         n_points = 41
         forces = member.get_all_forces_array(['1.0D'], n_points)
-        x = forces['x']
         shear = forces['Fy'][0, :]
         moment = forces['Mz'][0, :]
 
@@ -157,7 +156,6 @@ class TestSimplySupportedBeams:
 
         # Check reactions
         R1_analytical = abs(P) * b / L
-        R2_analytical = abs(P) * a / L
 
         # Shear at left support equals R1
         V_left = member.shear('Fy', 0.01, '1.0D')
@@ -189,7 +187,6 @@ class TestSimplySupportedBeams:
 
         # Check reactions via shear at supports
         R1_analytical = w_max * L / 6
-        R2_analytical = w_max * L / 3
 
         V_left = member.shear('Fy', 0.01, '1.0D')
         assert abs(V_left) == pytest.approx(R1_analytical, rel=1e-3)

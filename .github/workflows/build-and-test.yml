@@ -46,8 +46,11 @@ jobs:
         enable-cache: true
 
     - name: Install the project
-      # `--no-build`: every dependency must come from a prebuilt wheel on every interpreter above
-      run: uv sync --locked --no-build ${{ matrix.sync-args }} --all-groups
+      # Dependencies first, with `--no-build`: each must come from a prebuilt wheel on every
+      # interpreter above. Then the project itself, which is always built from source.
+      run: |
+        uv sync --locked --no-build --no-install-project ${{ matrix.sync-args }} --all-groups
+        uv sync --locked ${{ matrix.sync-args }} --all-groups
 
     - name: Lint with flake8
       run: |

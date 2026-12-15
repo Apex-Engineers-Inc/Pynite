@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 Tests for PhysMember discretization and stability detection features.
 
@@ -13,9 +12,6 @@ Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
 import pytest
-import sys
-from io import StringIO
-from math import isclose
 
 from Pynite import FEModel3D
 from Pynite.PhysMember import PhysMember
