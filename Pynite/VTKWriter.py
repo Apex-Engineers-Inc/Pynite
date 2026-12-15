@@ -5,7 +5,10 @@ This module contains the VTKWriter class, which fetches the FEModel3D data and w
 
 from __future__ import annotations # Allows more recent type hints features
 
-import vtk
+from Pynite._lazy_import import lazy_module
+
+# Apex: vtk is imported on first use so Pynite imports without it
+vtk = lazy_module('vtk')
 import os
 import tempfile
 import subprocess
@@ -16,7 +19,6 @@ from scipy.interpolate import RegularGridInterpolator
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-    from typing import Dict, Tuple, List
     from Pynite.FEModel3D import FEModel3D, Member3D
 
 class VTKWriter:
@@ -31,6 +33,9 @@ class VTKWriter:
         self._members_written = False
         self._quads_written = False
         self.log = log
+
+    def __repr__(self) -> str:
+        return f"VTKWriter(model={self.model!r})"
 
     def write_to_vtk(self, path: str):
         """
@@ -77,7 +82,7 @@ class VTKWriter:
         node_names.SetName("Name")
 
         node_cells = vtk.vtkCellArray()
-        node_ids: Dict[str, int] = {}
+        node_ids: dict[str, int] = {}
         for node in self.model.nodes.values():
             point_id = points.InsertNextPoint(node.X, node.Y, node.Z)
             node_ids[node.name] = point_id
@@ -97,7 +102,7 @@ class VTKWriter:
             reaction_constraints.SetNumberOfComponents(6)
 
             displacements = vtk.vtkDoubleArray()
-            displacements.SetName("Displacements D")
+            displacements.SetName(f"Displacements D - {combo}")
             displacements.SetNumberOfComponents(3)
 
             forces = vtk.vtkDoubleArray()
@@ -127,13 +132,15 @@ class VTKWriter:
                 moments.InsertTuple3(node_id, node.RxnMX[combo], node.RxnMY[combo], node.RxnMZ[combo])
 
                 # calculate the NodeLoad for each node
-                fl: Dict[str,float] = {"X":0,"Y":0,"Z":0}
-                ml: Dict[str,float] = {"X":0,"Y":0,"Z":0}
+                fl: dict[str,float] = {"X":0,"Y":0,"Z":0}
+                ml: dict[str,float] = {"X":0,"Y":0,"Z":0}
                 for (f_or_m, direction), magnitude, case in node.NodeLoads:
+                    # Apply combination factors; omitted load cases contribute zero.
+                    factor = self.model.load_combos[combo].factors.get(case, 0)
                     if f_or_m == "F":
-                        fl[direction] += magnitude
+                        fl[direction] += magnitude * factor
                     elif f_or_m == "M":
-                        ml[direction] += magnitude
+                        ml[direction] += magnitude * factor
 
                 force_loads.InsertTuple3(node_id, fl["X"], fl["Y"], fl["Z"])
                 moment_loads.InsertTuple3(node_id, ml["X"], ml["Y"], ml["Z"])
@@ -167,7 +174,7 @@ class VTKWriter:
         #### CREATE LINE CELLS ####
         # each (sub)member is further subdivided into line segments
         lines = vtk.vtkCellArray()
-        submembers: List[Tuple[Tuple[float, float], Member3D, vtk.vtkLine]] = []
+        submembers: list[tuple[tuple[float, float], Member3D, vtk.vtkLine]] = []
         for member in self.model.members.values():
             if len(member.sub_members) == 0:
                 # The model has not been analyzed yet. Only add straight lines between the nodes
@@ -202,6 +209,34 @@ class VTKWriter:
         ugrid_members = vtk.vtkUnstructuredGrid()
         ugrid_members.SetPoints(points)
         ugrid_members.SetCells(vtk.VTK_LINE, lines)
+
+        #### MEMBER RELEASES DATA ####
+        # Add member end releases as cell data
+        member_releases = vtk.vtkIntArray()
+        member_releases.SetName("End Releases")
+        member_releases.SetNumberOfComponents(12)  # 12 DOFs (Rx, Ry, Rz, Mx, My, Mz for each end)
+        
+        for i, name in enumerate(["DXi", "DYi", "DZi", "RXi", "RYi", "RZi", "DXj", "DYj", "DZj", "RXj", "RYj", "RZj"]):
+            member_releases.SetComponentName(i, name)
+        
+        cell_id = 0
+        for member in self.model.members.values():
+            if len(member.sub_members) == 0:
+                # Single uninformed element
+                member_releases.InsertTuple(cell_id, tuple(int(r) for r in member.Releases))
+                cell_id += 1
+            else:
+                # Member releases are defined once on the full member (i/j ends).
+                # They are NOT applied per sub-member segment. We only duplicate the
+                # same 12 release flags onto every exported line cell so the metadata is
+                # available regardless of which segment is selected in post-processing.
+                for subm in member.sub_members.values():
+                    n = 11  # Number of segments
+                    for _ in range(n - 1):
+                        member_releases.InsertTuple(cell_id, tuple(int(r) for r in member.Releases))
+                        cell_id += 1
+        
+        ugrid_members.GetCellData().AddArray(member_releases)
 
         #### MEMBER Data ####
         for combo in self.model.load_combos.keys():
@@ -332,7 +367,7 @@ class VTKWriter:
         quads = vtk.vtkCellArray() # this holds all cell data. A cell is in this case the vtkBiQuadraticQuads
 
         # keeps track of all vtk subquads for every Pynite Quad by name
-        quad_references: Dict[str, List[vtk.vtkBiQuadraticQuad]] = {}
+        quad_references: dict[str, list[vtk.vtkBiQuadraticQuad]] = {}
 
         # this loops through every Pynite quad and creates 4 vtkBiQuadraticQuad elements and their point data
         for quad in self.model.quads.values():

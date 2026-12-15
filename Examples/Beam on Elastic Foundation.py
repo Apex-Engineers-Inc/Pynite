@@ -1,4 +1,3 @@
-# -*- coding: utf-8 -*-
 """
 This example shows how to generate a beam on elastic foundation by using spring supports. All units
 in this model are expressed in terms of kips (force) and inches (length).
@@ -69,7 +68,6 @@ boef.analyze(log=True, check_statics=True)
 # Render the mdoel with the deformed shape using Pynite's buit-in renderer
 from Pynite.Rendering import Renderer
 renderer = Renderer(boef)
-renderer.annotation_size = 1.5
 renderer.deformed_shape = True
 renderer.window_width = 750   # Measured in pixels
 renderer.window_height = 250 

@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from Pynite.FEModel3D import FEModel3D
 
-class Material():
+class Material:
     """
     A class representing a material assigned to a Member3D, Plate or Quad in a finite element model.
 
@@ -36,3 +36,6 @@ class Material():
         self.nu: float = nu
         self.rho: float = rho
         self.fy: float | None = fy
+
+    def __repr__(self) -> str:
+        return f"Material(name={self.name!r}, E={self.E}, G={self.G}, nu={self.nu})"

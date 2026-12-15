@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.abspath('../..'))
 project = 'Pynite'
 copyright = '2023, D. Craig Brinck, SE'
 author = 'D. Craig Brinck, SE'
-release = '2.0.0'
+release = '3.3.0'
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
@@ -29,10 +29,10 @@ extensions = ['sphinx.ext.autodoc']
 autoclass_content = 'class'
 
 # autodoc settings
-autodoc_mock_imports = ['numpy', 'IPython', 'vtk', 'pdfkit', 'prettytable', 'matplotlib', 'matplotlib.pyplot', 'pyvista']  # Mock import dependencies
+autodoc_mock_imports = ['IPython', 'vtk', 'prettytable', 'matplotlib', 'matplotlib.pyplot', 'pyvista']  # Mock optional dependencies
 
 templates_path = ['_templates']
-exclude_patterns = ['pushover.rst']
+exclude_patterns = []
 
 # -- Options for HTML output -------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#options-for-html-output
@@ -40,7 +40,5 @@ exclude_patterns = ['pushover.rst']
 # html_theme = 'alabaster'
 html_theme = 'bizstyle'
 html_theme_options = {
-    "sidebarwidth": "300px",
-    "navigation_depth": 1
+    "sidebarwidth": "300px"
 }
-html_static_path = ['_static']

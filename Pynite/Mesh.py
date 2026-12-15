@@ -7,11 +7,10 @@ from Pynite.Quad3D import Quad3D
 from Pynite.Plate3D import Plate3D
 
 if TYPE_CHECKING:
-    from typing import List, Union, Dict
     from Pynite.FEModel3D import FEModel3D
 
 
-class Mesh():
+class Mesh:
     """
     A parent class for meshes to inherit from.
     """
@@ -44,18 +43,76 @@ class Mesh():
         self.last_node = None               # The name of the last node in the mesh
         self.start_element = start_element  # The name of the first element in the mesh
         self.last_element = None            # The name of the last element in the mesh
-        self.nodes: Dict[str, Node3D] = {}  # A dictionary containing the nodes in the mesh
-        self.elements: Dict[str, Union[Quad3D, Plate3D]] = {}  # A dictionary containing the elements in the mesh
+        self.nodes: dict[str, Node3D] = {}  # A dictionary containing the nodes in the mesh
+        self.elements: dict[str, Quad3D | Plate3D] = {}  # A dictionary containing the elements in the mesh
         self.element_type = 'Quad'          # The type of element used in the mesh
         self.is_generated = False          # A flag indicating whether the mesh has been generated
+        self.needs_update = False          # A flag indicating whether the mesh needs regeneration due to changes
+
+    def __repr__(self) -> str:
+        return f"Mesh(material_name={self.material_name!r}, thickness={self.thickness})"
+
+    def _remove_from_model(self) -> None:
+        """Removes the mesh's nodes and elements from the model in preparation for regeneration.
+        Nodes that are connected to elements outside the mesh are preserved.
+        """
+
+        # Remove all elements in the mesh from the model
+        for element_name in list(self.elements.keys()):
+            element = self.elements[element_name]
+            if element.type == 'Rect' and element_name in self.model.plates:
+                del self.model.plates[element_name]
+            elif element.type == 'Quad' and element_name in self.model.quads:
+                del self.model.quads[element_name]
+
+        # Build a set of nodes that are shared between this mesh and elements outside the mesh
+        # (i.e., nodes that exist in both the mesh and external elements)
+        shared_nodes = set()
+        
+        # Check quads and plates - only add nodes that are actually in BOTH the mesh and the external element
+        for element in list(self.model.quads.values()) + list(self.model.plates.values()):
+            # Check if this element is not in the current mesh
+            if element.name not in self.elements:
+                # Add only the nodes of this element that are also in the mesh
+                if element.i_node.name in self.nodes:
+                    shared_nodes.add(element.i_node.name)
+                if element.j_node.name in self.nodes:
+                    shared_nodes.add(element.j_node.name)
+                if element.m_node.name in self.nodes:
+                    shared_nodes.add(element.m_node.name)
+                if element.n_node.name in self.nodes:
+                    shared_nodes.add(element.n_node.name)
+        
+        # Check members - only add nodes that are actually in BOTH the mesh and the member
+        for member in list(self.model.members.values()):
+            if member.i_node.name in self.nodes:
+                shared_nodes.add(member.i_node.name)
+            if member.j_node.name in self.nodes:
+                shared_nodes.add(member.j_node.name)
+        
+        # Check springs - only add nodes that are actually in BOTH the mesh and the spring
+        for spring in list(self.model.springs.values()):
+            if spring.i_node.name in self.nodes:
+                shared_nodes.add(spring.i_node.name)
+            if spring.j_node.name in self.nodes:
+                shared_nodes.add(spring.j_node.name)
+
+        # Remove nodes from the model only if they're not shared with other elements
+        for node_name in list(self.nodes.keys()):
+            if node_name in self.model.nodes and node_name not in shared_nodes:
+                del self.model.nodes[node_name]
+
+        # Clear the mesh's internal dictionaries
+        self.nodes.clear()
+        self.elements.clear()
 
     def _rename_duplicates(self) -> None:
         """Renames any nodes or elements in the mesh that are already in the model
         """
 
         # Initialize lists to track node and element name changes
-        revised_nodes: Dict[str, Node3D] = {}
-        revised_elements: Dict[str, Union[Quad3D, Plate3D]] = {}
+        revised_nodes: dict[str, Node3D] = {}
+        revised_elements: dict[str, Quad3D | Plate3D] = {}
 
         # Step through each node in the mesh
         for node in self.nodes.values():
@@ -172,7 +229,7 @@ class Mesh():
                 if isinstance(combo_tags, str):
                     include = (load_combo.name == combo_tags)
                 elif isinstance(combo_tags, list):
-                    include = any(tag in load_combo.tags for tag in combo_tags)
+                    include = any(tag in (load_combo.combo_tags or []) for tag in combo_tags)
                 else:
                     include = False
 
@@ -262,7 +319,7 @@ class Mesh():
                 if isinstance(combo_tags, str):
                     include = (load_combo.name == combo_tags)
                 elif isinstance(combo_tags, list):
-                    include = any(tag in load_combo.tags for tag in combo_tags)
+                    include = any(tag in (load_combo.combo_tags or []) for tag in combo_tags)
                 else:
                     include = False
 
@@ -357,7 +414,7 @@ class Mesh():
                 if isinstance(combo_tags, str):
                     include = (load_combo.name == combo_tags)
                 elif isinstance(combo_tags, list):
-                    include = any(tag in load_combo.tags for tag in combo_tags)
+                    include = any(tag in (load_combo.combo_tags or []) for tag in combo_tags)
                 else:
                     include = False
 
@@ -448,7 +505,7 @@ class Mesh():
                 if isinstance(combo_tags, str):
                     include = (load_combo.name == combo_tags)
                 elif isinstance(combo_tags, list):
-                    include = any(tag in load_combo.tags for tag in combo_tags)
+                    include = any(tag in (load_combo.combo_tags or []) for tag in combo_tags)
                 else:
                     include = False
 
@@ -536,7 +593,7 @@ class Mesh():
                 if isinstance(combo_tags, str):
                     include = (load_combo.name == combo_tags)
                 elif isinstance(combo_tags, list):
-                    include = any(tag in load_combo.tags for tag in combo_tags)
+                    include = any(tag in (load_combo.combo_tags or []) for tag in combo_tags)
                 else:
                     include = False
 
@@ -628,7 +685,7 @@ class Mesh():
                 if isinstance(combo_tags, str):
                     include = (load_combo.name == combo_tags)
                 elif isinstance(combo_tags, list):
-                    include = any(tag in load_combo.tags for tag in combo_tags)
+                    include = any(tag in (load_combo.combo_tags or []) for tag in combo_tags)
                 else:
                     include = False
 
@@ -660,7 +717,7 @@ class Mesh():
 
 class RectangleMesh(Mesh):
 
-    def __init__(self, mesh_size: float, width: float, height: float, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1.0, ky_mod: float = 1.0, origin: List[float] = [0, 0, 0], plane: str = 'XY', x_control: List[float] | None = None, y_control: List[float] | None = None, start_node: str = 'N1', start_element: str = 'Q1', element_type: str = 'Quad') -> None:
+    def __init__(self, mesh_size: float, width: float, height: float, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1.0, ky_mod: float = 1.0, origin: list[float] = [0, 0, 0], plane: str = 'XY', x_control: list[float] | None = None, y_control: list[float] | None = None, start_node: str = 'N1', start_element: str = 'Q1', element_type: str = 'Quad') -> None:
         """
         A rectangular mesh of elements.
 
@@ -714,9 +771,16 @@ class RectangleMesh(Mesh):
         else: self.y_control = y_control
 
         self.element_type = element_type
-        self.openings: Dict[str, RectOpening] = {}
+        self.openings: dict[str, RectOpening] = {}
     
+    def __repr__(self) -> str:
+        return f"RectangleMesh(material_name={self.material_name!r}, width={self.width}, height={self.height}, thickness={self.thickness})"
+
     def generate(self) -> None:
+
+        # Remove old mesh elements and nodes from the model if regenerating
+        if self.is_generated:
+            self._remove_from_model()
 
         mesh_size = self.mesh_size
         width = self.width
@@ -757,6 +821,11 @@ class RectangleMesh(Mesh):
                 unique_list.append(y_control[i])
         unique_list.append(y_control[-1])
         y_control = unique_list
+
+        # Remove any control points that fall outside the mesh boundaries
+        # Control points outside [0, width] or [0, height] would create elements outside the intended mesh
+        x_control = [val for val in x_control if val >= -1e-10 and val <= width + 1e-10]
+        y_control = [val for val in y_control if val >= -1e-10 and val <= height + 1e-10]
     
         # Each node number will be increased by the offset calculated below
         node_offset = int(self.start_node[1:]) - 1
@@ -975,6 +1044,7 @@ class RectangleMesh(Mesh):
 
         # Flag the mesh as generated
         self.is_generated = True
+        self.needs_update = False
 
     def node_local_coords(self, node: Node3D) -> tuple[float, float]:
         """Calculates a node's position in the mesh's local x/y coordinate system.
@@ -1020,11 +1090,12 @@ class RectangleMesh(Mesh):
         self.x_control.append(x_left + width)
         self.y_control.append(y_bott + height)
 
-        # Flag the mesh as not generated yet
-        self.is_generated = False
+        # Flag that regeneration is needed if already generated
+        if self.is_generated:
+            self.needs_update = True
 
 
-class RectOpening():
+class RectOpening:
     """
     Represents a rectangular opening in a rectangular mesh.
     """
@@ -1047,6 +1118,9 @@ class RectOpening():
         self.width = width
         self.height = height
 
+    def __repr__(self) -> str:
+        return f"RectOpening(x_left={self.x_left}, y_bott={self.y_bott}, width={self.width}, height={self.height})"
+
 #%%           
 class AnnulusMesh(Mesh):
     """
@@ -1054,7 +1128,7 @@ class AnnulusMesh(Mesh):
     """
 
     def __init__(self, mesh_size: float, outer_radius: float, inner_radius: float, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1,
-        ky_mod: float = 1, origin: List[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
+        ky_mod: float = 1, origin: list[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
 
         """Annular (donut) mesh between inner and outer radii.
 
@@ -1097,8 +1171,15 @@ class AnnulusMesh(Mesh):
         
         # self.generate()
     
+    def __repr__(self) -> str:
+        return f"AnnulusMesh(material_name={self.material_name!r}, outer_radius={self.outer_radius}, inner_radius={self.inner_radius}, thickness={self.thickness})"
+
     def generate(self) -> None:
         
+        # Remove old mesh elements and nodes from the model if regenerating
+        if self.is_generated:
+            self._remove_from_model()
+
         mesh_size = self.mesh_size
         r_outer = self.outer_radius
         r_inner = self.inner_radius
@@ -1171,6 +1252,7 @@ class AnnulusMesh(Mesh):
         
         # Flag the mesh as generated
         self.is_generated = True
+        self.needs_update = False
 
 #%%
 class AnnulusRingMesh(Mesh):
@@ -1179,7 +1261,7 @@ class AnnulusRingMesh(Mesh):
     """
 
     def __init__(self, outer_radius: float, inner_radius: float, num_quads: int, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1,
-                 origin: List[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
+                 origin: list[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
 
         """Single annular ring of quads between two radii.
 
@@ -1224,7 +1306,14 @@ class AnnulusRingMesh(Mesh):
         # Generate the nodes and elements
         self.generate()
 
+    def __repr__(self) -> str:
+        return f"AnnulusRingMesh(material_name={self.material_name!r}, outer_radius={self.outer_radius}, inner_radius={self.inner_radius}, thickness={self.thickness})"
+
     def generate(self) -> None:
+
+        # Remove old mesh elements and nodes from the model if regenerating
+        if self.is_generated:
+            self._remove_from_model()
 
         n = self.n  # Number of plates in the initial ring
 
@@ -1324,6 +1413,7 @@ class AnnulusRingMesh(Mesh):
         
         # Flag the mesh as generated
         self.is_generated = True
+        self.needs_update = False
 
 
 class AnnulusTransRingMesh(Mesh):
@@ -1331,7 +1421,7 @@ class AnnulusTransRingMesh(Mesh):
     A mesh of quadrilaterals forming an annular ring (a donut) with the mesh transitioning to a finer on the outer edge.
     """
 
-    def __init__(self, outer_radius: float, inner_radius: float, num_inner_quads: int, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1, origin: List[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
+    def __init__(self, outer_radius: float, inner_radius: float, num_inner_quads: int, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1, origin: list[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
         """Creates an annular ring (a donut) with the mesh transitioning to a finer mesh on the outer edge
 
         :param outer_radius: The outer radius of the annular ring.
@@ -1375,7 +1465,14 @@ class AnnulusTransRingMesh(Mesh):
         # Create the mesh
         self.generate()
 
+    def __repr__(self) -> str:
+        return f"AnnulusTransRingMesh(material_name={self.material_name!r}, outer_radius={self.r3}, inner_radius={self.inner_radius}, thickness={self.thickness})"
+
     def generate(self) -> None:
+
+        # Remove old mesh elements and nodes from the model if regenerating
+        if self.is_generated:
+            self._remove_from_model()
 
         n = self.n  # Number of plates in the outside of the ring (coarse mesh)
 
@@ -1519,6 +1616,7 @@ class AnnulusTransRingMesh(Mesh):
         
         # Flag the mesh as generated
         self.is_generated = True
+        self.needs_update = False
 
 
 class FrustrumMesh(AnnulusMesh):
@@ -1527,7 +1625,7 @@ class FrustrumMesh(AnnulusMesh):
     """
 
     def __init__(self, mesh_size: float, large_radius: float, small_radius: float, height: float, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1,
-                 origin: List[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
+                 origin: list[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1') -> None:
         """Conical frustum mesh generated from an annulus and then tapered to height.
 
         :param mesh_size: Target element size for the base annulus.
@@ -1564,6 +1662,9 @@ class FrustrumMesh(AnnulusMesh):
         
         self.height = height
     
+    def __repr__(self) -> str:
+        return f"FrustrumMesh(material_name={self.material_name!r}, large_radius={self.outer_radius}, small_radius={self.inner_radius}, height={self.height}, thickness={self.thickness})"
+
     def generate(self) -> None:
 
         super().generate()
@@ -1600,7 +1701,7 @@ class FrustrumMesh(AnnulusMesh):
 #%%
 class CylinderMesh(Mesh):
 
-    def __init__(self, mesh_size: float, radius: float, height: float, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1,origin: List[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1', num_elements: int | None = None, element_type: str = 'Quad') -> None:
+    def __init__(self, mesh_size: float, radius: float, height: float, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1,origin: list[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1', num_elements: int | None = None, element_type: str = 'Quad') -> None:
 
         """Cylindrical shell mesh.
 
@@ -1658,8 +1759,15 @@ class CylinderMesh(Mesh):
         # Generate the mesh
         self.generate()
     
+    def __repr__(self) -> str:
+        return f"CylinderMesh(material_name={self.material_name!r}, radius={self.radius}, height={self.h}, thickness={self.thickness})"
+
     def generate(self) -> None:
         
+        # Remove old mesh elements and nodes from the model if regenerating
+        if self.is_generated:
+            self._remove_from_model()
+
         # Get the mesh thickness and the material name
         thickness = self.thickness
         material_name = self.material_name
@@ -1732,6 +1840,7 @@ class CylinderMesh(Mesh):
         
         # Flag the mesh as generated
         self.is_generated = True
+        self.needs_update = False
 
 #%%
 class CylinderRingMesh(Mesh):
@@ -1775,7 +1884,7 @@ class CylinderRingMesh(Mesh):
     """
 
     def __init__(self, radius: float, height: float, num_elements: int, thickness: float, material_name: str, model: FEModel3D, kx_mod: float = 1, ky_mod: float = 1,
-                 origin: List[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1',
+                 origin: list[float] = [0, 0, 0], axis: str = 'Y', start_node: str = 'N1', start_element: str = 'Q1',
                  element_type: str = 'Quad') -> None:
 
         super().__init__(thickness, material_name, model, kx_mod, ky_mod, start_node=start_node, start_element=start_element)
@@ -1792,10 +1901,17 @@ class CylinderRingMesh(Mesh):
         # Generate the nodes and elements
         self.generate()
 
+    def __repr__(self) -> str:
+        return f"CylinderRingMesh(material_name={self.material_name!r}, radius={self.radius}, height={self.height}, thickness={self.thickness})"
+
     def generate(self) -> None:
         """
         Generates the nodes and elements in the mesh.
         """
+
+        # Remove old mesh elements and nodes from the model if regenerating
+        if self.is_generated:
+            self._remove_from_model()
 
         num_elements = self.num_elements  # Number of quadrilaterals in the ring
         n = self.num_elements
@@ -1916,8 +2032,9 @@ class CylinderRingMesh(Mesh):
             
         # Flag the mesh as generated
         self.is_generated = True
+        self.needs_update = False
         
-def check_mesh_integrity(mesh: Mesh, console_log: bool = True) -> Union[str, List[str], None]:
+def check_mesh_integrity(mesh: Mesh, console_log: bool = True) -> str | list[str] | None:
     """Runs basic integrity checks to ensure the mesh is in sync with its model. Usually you don't
     want to run this check unless the mesh has been generated since generating the mesh is what
     syncs it to the model.

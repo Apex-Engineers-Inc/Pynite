@@ -1,18 +1,28 @@
 from __future__ import annotations  # Allows more recent type hints features
-from typing import TYPE_CHECKING, Literal, Union, List
+from typing import TYPE_CHECKING, Literal
 from math import isclose
 
 from numpy import array, zeros, add, subtract, matmul, insert, dot, cross, divide, count_nonzero, concatenate
-from numpy import linspace, vstack, hstack, allclose, radians, sin, cos
+from numpy import linspace, vstack, allclose, radians, sin, cos, maximum, minimum, asarray, empty
 from numpy.linalg import inv, pinv, norm
 
 import Pynite.FixedEndReactions
 from Pynite.BeamSegZ import BeamSegZ
 from Pynite.BeamSegY import BeamSegY
+from Pynite.Section import PLASTIC_TOL
+
+# Fraction of its elastic stiffness a plastic hinge keeps in pushover analysis. When hinges form
+# on every member framing into a node, that node's rotation would otherwise have no stiffness at
+# all and the global stiffness matrix would become singular. This is a "joint mechanism", which is
+# not a real collapse mechanism. Following footnote 5 of Section 12.7 (p. 359) of `Matrix
+# Structural Analysis, 2nd Edition` (McGuire, Gallagher & Ziemian), a very small elastic stiffness
+# is kept in parallel with each yielded end. It is small enough not to affect results, but it lets
+# real mechanisms be told apart from joint mechanisms.
+RESIDUAL_HINGE_STIFFNESS = 1e-6
 
 if TYPE_CHECKING:
 
-    from typing import Dict, List, Tuple, Optional, Any, Literal
+    from typing import Any, Literal
 
     from numpy import float64
     from numpy.typing import NDArray
@@ -24,7 +34,7 @@ if TYPE_CHECKING:
     from Pynite.LoadCombo import LoadCombo
 
 
-class Member3D():
+class Member3D:
     """
     A class representing a 3D frame element in a finite element model.
 
@@ -76,36 +86,51 @@ class Member3D():
         except KeyError:
             raise NameError(f"No section names '{section_name}'")
 
-        # Variables used to track nonlinear material member end forces
-        self._fxi: float = 0
-        self._myi: float = 0
-        self._mzi: float = 0
-        self._fxj: float = 0
-        self._myj: float = 0
-        self._mzj: float = 0
+        # Nonlinear local end-force history by load combo.
+        # DOF order: [fxi, fyi, fzi, mxi, myi, mzi, fxj, fyj, fzj, mxj, myj, mzj]
+        self.f_nonlin: dict = {}   # Variable used to track the total local end force vector from the end of the previous nonlinear load step
+        self.df_nonlin: dict = {}  # Variable used to track the change in the local end force vector for the current nonlinear load step
 
         # Variable used to track plastic load reveral
         self.i_reversal: bool = False
         self.j_reversal: bool = False
 
         self.rotation: float = rotation  # Member rotation (degrees) about its local x-axis
-        self.PtLoads: List[Tuple] = []  # A list of point loads & moments applied to the element (Direction, P, x, case='Case 1') or (Direction, M, x, case='Case 1')
-        self.DistLoads: List[Tuple] = []       # A list of linear distributed loads applied to the element (Direction, w1, w2, x1, x2, case='Case 1', self_weight=False)
-        self.SegmentsZ: List[BeamSegZ] = []       # A list of mathematically continuous beam segments for z-bending
-        self.SegmentsY: List[BeamSegY] = []       # A list of mathematically continuous beam segments for y-bending
-        self.SegmentsX: List[BeamSegZ] = []       # A list of mathematically continuous beam segments for torsion
-        self.Releases: List[bool] = [False, False, False, False, False, False, False, False, False, False, False, False]
+        self.PtLoads: list[tuple] = []  # A list of point loads & moments applied to the element (Direction, P, x, case='Case 1') or (Direction, M, x, case='Case 1')
+        self.DistLoads: list[tuple] = []       # A list of linear distributed loads applied to the element (Direction, w1, w2, x1, x2, case='Case 1', self_weight=False)
+        self.SegmentsZ: list[BeamSegZ] = []       # A list of mathematically continuous beam segments for z-bending
+        self.SegmentsY: list[BeamSegY] = []       # A list of mathematically continuous beam segments for y-bending
+        self.SegmentsX: list[BeamSegZ] = []       # A list of mathematically continuous beam segments for torsion
+        self.Releases: list[bool] = [False, False, False, False, False, False, False, False, False, False, False, False]
         self.tension_only: bool = tension_only  # Indicates whether the member is tension-only
         self.comp_only: bool = comp_only  # Indicates whether the member is compression-only
 
         # Members need to track whether they are active or not for any given load combination. They may become inactive for a load combination during a tension/compression-only analysis. This dictionary will be used when the model is solved.
-        self.active: Dict[str, bool] = {}  # Key = load combo name, Value = True or False
+        self.active: dict[str, bool] = {}  # Key = load combo name, Value = True or False
 
         # The 'Member3D' object will store results for one load combination at a time. To reduce repetative calculations the '_solved_combo' variable will be used to track whether the member needs to be resegmented before running calculations for any given load combination.
         self._solved_combo: LoadCombo | None = None  # The current solved load combination
 
+        # Apex: caches for fast result extraction. Geometry caches are cleared by `_clear_caches`;
+        # per-combo result caches by `_clear_results_cache`, which `Analysis` calls whenever nodal
+        # displacements change.
+        self._cached_T: NDArray[float64] | None = None  # Cached transformation matrix
+        self._cached_T_inv: NDArray[float64] | None = None  # Cached inverse transformation matrix
+        self._cached_k: NDArray[float64] | None = None  # Cached condensed local elastic stiffness matrix
+        self._cached_k12_k22inv: NDArray[float64] | None = None  # Cached k12 @ inv(k22), for condensing fer
+        self._cached_L: float | None = None  # Cached length
+        self._cached_d: dict[str, NDArray[float64]] = {}  # Cached local displacement vectors per combo
+        self._cached_f: dict[str, NDArray[float64]] = {}  # Cached local force vectors per combo
+        self._cached_fer: dict[str, NDArray[float64]] = {}  # Cached fixed end reaction vectors per combo
+        self._fast_path_cache: dict[str, Any] = {}  # Cache for fast path computations
+        self._cached_geom: tuple | None = None  # Node coordinates and rotation the caches were built for
+
         # Members need a link to the model they belong to
         self.model: FEModel3D = model
+
+# %%
+    def __repr__(self) -> str:
+        return f"Member3D(name={self.name!r}, i_node={self.i_node.name!r}, j_node={self.j_node.name!r})"
 
 # %%
     def L(self) -> float:
@@ -117,10 +142,13 @@ class Member3D():
         """
 
         # Return the distance between the two nodes
-        return self.i_node.distance(self.j_node)
+        self._check_geometry()
+        if self._cached_L is None:
+            self._cached_L = self.i_node.distance(self.j_node)
+        return self._cached_L
 
 # %%
-    def _partition_D(self) -> Tuple[List[int], List[int]]:
+    def _partition_D(self) -> tuple[list[int], list[int]]:
         """
         Builds lists of unreleased and released degree of freedom indices for the member.
 
@@ -143,40 +171,51 @@ class Member3D():
         return R1_indices, R2_indices
 
 # %%
-    def k(self) -> NDArray[Any]:
+    def ke(self, combo_name: str | None = None) -> NDArray[Any]:
         """
-        Returns the condensed (and expanded) local stiffness matrix for the member.
+        Returns the condensed (and expanded) local elastic stiffness matrix for the member.
 
-        :return: The condensed local stiffness matrix
+        :param combo_name: If given and the member is inactive for this load combination, a zero matrix is returned. If `None` the member's elastic stiffness is returned regardless of its active state. Defaults to `None`.
+        :type combo_name: str, optional
+        :return: The condensed local elastic stiffness matrix
         :rtype: ndarray
         """
 
+        # An inactive member (e.g. a slack tension-only member) has no stiffness for this combo
+        if combo_name is not None and not self.active.get(combo_name, True):
+            return zeros((12, 12))
+
+        self._check_geometry()
+        if self._cached_k is not None:
+            return self._cached_k
+
         # Partition the local stiffness matrix as 4 submatrices in
         # preparation for static condensation
-        k11, k12, k21, k22 = self._partition(self._k_unc())
+        ke11, ke12, ke21, ke22 = self._partition(self._ke_unc())
 
         # Calculate the condensed local stiffness matrix
-        k_Condensed = subtract(k11, matmul(matmul(k12, inv(k22)), k21))
+        ke_condensed = subtract(ke11, matmul(matmul(ke12, inv(ke22)), ke21))
 
         # Expand the condensed local stiffness matrix
         i = 0
         for DOF in self.Releases:
 
             if DOF == True:
-                k_Condensed = insert(k_Condensed, i, 0, axis=0)
-                k_Condensed = insert(k_Condensed, i, 0, axis=1)
+                ke_condensed = insert(ke_condensed, i, 0, axis=0)
+                ke_condensed = insert(ke_condensed, i, 0, axis=1)
 
             i += 1
 
         # Return the local stiffness matrix, with end releases applied
-        return k_Condensed
+        self._cached_k = ke_condensed
+        return ke_condensed
 
 # %%
-    def _k_unc(self) -> NDArray[float64]:
+    def _ke_unc(self) -> NDArray[float64]:
         """
-        Returns the uncondensed local stiffness matrix for the member.
+        Returns the uncondensed local elastic stiffness matrix for the member.
 
-        :return: The uncondensed local stiffness matrix
+        :return: The uncondensed local elastic stiffness matrix
         :rtype: NDArray[float64]
         """
 
@@ -190,7 +229,7 @@ class Member3D():
         L = self.L()
 
         # Create the uncondensed local stiffness matrix
-        k = array([[A*E/L,  0,             0,             0,      0,            0,            -A*E/L, 0,             0,             0,      0,            0           ],
+        ke = array([[A*E/L,  0,             0,             0,      0,            0,            -A*E/L, 0,             0,             0,      0,            0           ],
                    [0,      12*E*Iz/L**3,  0,             0,      0,            6*E*Iz/L**2,  0,      -12*E*Iz/L**3, 0,             0,      0,            6*E*Iz/L**2 ],
                    [0,      0,             12*E*Iy/L**3,  0,      -6*E*Iy/L**2, 0,            0,      0,             -12*E*Iy/L**3, 0,      -6*E*Iy/L**2, 0           ],
                    [0,      0,             0,             G*J/L,  0,            0,            0,      0,             0,             -G*J/L, 0,            0           ],
@@ -204,7 +243,7 @@ class Member3D():
                    [0,      6*E*Iz/L**2,   0,             0,      0,            2*E*Iz/L,     0,      -6*E*Iz/L**2,  0,             0,      0,            4*E*Iz/L    ]])
 
         # Return the uncondensed local stiffness matrix
-        return k
+        return ke
 
     def kg(self, P: float = 0) -> NDArray[float64]:
         """
@@ -267,66 +306,129 @@ class Member3D():
     def km(self, combo_name: str = 'Combo 1') -> NDArray[float64]:
         """Returns the local plastic reduction matrix for the element.
 
+        Once a member end becomes a plastic hinge, its force point (axial force and moments) has
+        to stay on the yield surface: the end can keep deforming, but it can't carry more force.
+        The plastic reduction matrix `[km]` (Equation 10.16 of `Matrix Structural Analysis, 2nd
+        Edition`) removes stiffness from the member to enforce this:
+
+            [km] = -[ke][G]([G]^T[ke][G])^-1[G]^T[ke]
+
+        `[G]` holds the gradient of the yield surface at each hinge: the direction perpendicular
+        to the surface. Plastic deformation happens in that direction (the text's "normality
+        criterion"), so `[km]` removes the member's stiffness in exactly that direction and nowhere
+        else. Added to `[ke]`, it leaves a member that resists forces along the yield surface but
+        offers no resistance to pushing the force point outward through it. Ends that are elastic
+        have a zero gradient and are not affected.
+
         :param combo_name: The name of the load combination to get the plastic reduction matrix for. Defaults to 'Combo 1'.
         :type combo_name: str, optional
         :return: The plastic reduction matrix for the element
         :rtype: NDArray[float64]
         """
 
-        # List the degrees of freedom associated with axial and bending stiffnesses
+        # List the degrees of freedom associated with  and bending stiffnesses
         # dofs = [0, 3, 4, 6, 9, 10]
 
         # Get the elastic local stiffness matrix (for only axial and bending)
         # Note that using the entire stiffness matrix with all terms would lead to an uninvertible term later on
-        ke = self.k()  # [dofs][:, dofs]
+        ke = self.ke()  # [dofs][:, dofs]
 
-        # Get the member's axial force
-        P = self._fxi
+        # Get the member's axial force for the requested load combination (based on the latest load step).
+        P = self._axial_force_nonlin(combo_name)
 
-        # Get the geometric local stiffness matrix (for only axial and bending)
-        kg = self.kg(P)  # [dofs][:, dofs]
-
-        # Get the total elastic local stiffness matrix
-        ke = add(ke, kg)
-
-        # Get the gradient to the failure surface at at each end of the element
-        if self.section is None:
-            raise Exception(f'Nonlinear material analysis requires member sections to be defined. A section definition is missing for element {self.name}.')
+        # Get the total elastic local stiffness matrix, including geometric effects only when
+        # the active solution path has second-order behavior enabled.
+        if self.model.solution == 'P-Delta':
+            keg = add(ke, self.kg(P))
+        elif self.model.solution == 'Pushover':
+            if getattr(self.model, '_pushover_P_Delta', False):
+                keg = add(ke, self.kg(P))
+            else:
+                keg = ke
         else:
+            keg = ke
 
-            # Check for load reversal at the i-node
-            if self.i_reversal == True:
-                # Gi is a null vector if load reversal is occuring
-                Gi = zeros((6, 1))
-            else:
-                Gi = self.section.G(self._fxi, self._myi, self._mzi)
+        # Get the gradient to the yield surface at each plastic end of the element
+        G = self._hinge_gradients(combo_name)
 
-            # Check for load reversal at the j-node
-            if self.j_reversal == True:
-                # Gj is a null vector if load reversal is occuring
-                Gj = zeros((6, 1))
-            else:
-                Gj = self.section.G(self._fxj, self._myj, self._mzj)
-
-        # Combine the gradients at the i and j-nodes
-        zeros_array = zeros((6, 1))
-        Gi = vstack((Gi, zeros_array))
-        Gj = vstack((zeros_array, Gj))
-        G = hstack((Gi, Gj))
-
-        if self.name == 'M1a':
-            M1a_Phi_i = self.section.Phi(self._fxi, self._myi, self._mzi)
-            print(f'M1a Phi_i: {M1a_Phi_i}')
-            # print(f'M1a Gi: {Gi}')
-
-        # Calculate the plastic reduction matrix for each end of the element
+        # Calculate the plastic reduction matrix for each end of the element. If neither end is a
+        # plastic hinge, the member is fully elastic and there is nothing to reduce.
         # TODO: Note that `ke` below already accounts for P-Delta effects and any member end releases which should spill into `km`. I believe end releases will resolve themselves because of this. We'll see how this tests when we get to testing. If it causes problems when end releases are applied we may need to adjust our calculation of G when end releases are present.
         # Check that G is not a zero matrix, which indicates no plastic behavior
         if allclose(G, 0, atol=1e-14):
             return zeros((12, 12))
         else:
             # Solve for `km` using a psuedo-inverse (pinv). The psuedo-inverse takes into account that we may have rows of zeros that make the matrix otherwise uninvertable.
-            return -ke @ G @ pinv(G.T @ ke @ G) @ G.T @ ke
+            # A small residual stiffness is retained at each hinge to prevent joint mechanisms
+            # (see `RESIDUAL_HINGE_STIFFNESS`).
+            return -(1 - RESIDUAL_HINGE_STIFFNESS)*(keg @ G @ pinv(G.T @ keg @ G) @ G.T @ keg)
+
+    def _axial_force_nonlin(self, combo_name: str) -> float:
+        """Returns the average axial force in the member (tension positive) from the accumulated
+        nonlinear end forces of a pushover analysis.
+
+        The local end force vector stores the axial force as `-T` at the i-end and `+T` at the
+        j-end for a member in tension `T`, so the average of the two is half their difference.
+        For example, a member in 10 kips of tension stores -10 at the i-end and +10 at the
+        j-end, and (10 - (-10))/2 = 10. The average is used because a distributed axial load
+        makes the two ends differ, and the geometric stiffness needs a single axial force for the
+        member.
+        """
+        f = self.f_nonlin[combo_name]
+        return float(asarray(f[6] - f[0]).reshape(-1)[0])/2
+
+    def _end_forces_nonlin(self, combo_name: str, end: str) -> tuple[float, float, float]:
+        """Returns the axial force and the two bending moments `(fx, my, mz)` at one end of the
+        member from the accumulated nonlinear end forces of a pushover analysis.
+
+        These are the forces the yield surface is written in terms of. Shear and torsion are not
+        considered in the yield surface.
+
+        :param end: 'i' or 'j'.
+        """
+        f = asarray(self.f_nonlin[combo_name], dtype=float).reshape(-1)
+
+        # The local end force vector lists [Fx, Fy, Fz, Mx, My, Mz] for the i-end (positions 0-5),
+        # then the same six for the j-end (positions 6-11)
+        k = 0 if end == 'i' else 6
+        return f[k], f[k + 4], f[k + 5]
+
+    def is_plastic(self, combo_name: str, end: str) -> bool:
+        """Returns `True` if the given end of the member is on the yield surface (a plastic
+        hinge) for the current state of a pushover analysis.
+
+        :param combo_name: The load combination being analyzed.
+        :param end: 'i' or 'j'.
+        """
+        if self.section is None:
+            return False
+
+        # The solver places new hinges on the yield surface (Phi = 1), but a hinge's force point
+        # can drift slightly inside it afterward (see `PLASTIC_TOL`). The tolerance keeps those
+        # ends counted as hinges.
+        return self.section.Phi(*self._end_forces_nonlin(combo_name, end)) >= 1 - PLASTIC_TOL
+
+    def _hinge_gradients(self, combo_name: str) -> NDArray[float64]:
+        """Returns the 12x2 matrix `[G]` of yield surface gradients for the member's plastic
+        hinges. A column is zero where that end is elastic, or where it has been flagged as
+        unloading elastically from the yield surface during the current load step.
+
+        The first column is for the i-end and the second for the j-end. Each column has 12 rows,
+        matching the member's 12 local degrees of freedom, but only the six rows for its own end
+        are filled in. Within those, only the axial and bending rows are nonzero, since the yield
+        surface depends only on axial force and bending moments.
+        """
+
+        if self.section is None:
+            raise Exception(f'Nonlinear material analysis requires member sections to be defined. A section definition is missing for element {self.name}.')
+
+        G = zeros((12, 2))
+        for col, (end, unloading) in enumerate((('i', self.i_reversal), ('j', self.j_reversal))):
+            if not unloading and self.is_plastic(combo_name, end):
+                k = 0 if end == 'i' else 6
+                G[k:k + 6, col] = asarray(self.section.G(*self._end_forces_nonlin(combo_name, end)), dtype=float).reshape(6)
+
+        return G
 
     def _m_unc(self, mass_combo_name: str, mass_direction: str = 'Y', gravity: float = 1.0) -> NDArray[float64]:
         """
@@ -427,9 +529,8 @@ class Member3D():
         L = self.L()
         m = zeros((12, 12))
 
-        # Distribute half mass to each node's translational DOFs
-        # TODO: Distribute the mass based on distance from each load instead
-        i_node_mass = load_mass*(1 - x)/L
+        # Distribute mass to each node's translational DOFs based on the load location
+        i_node_mass = load_mass*(L - x)/L
         j_node_mass = load_mass*x/L
         m[0, 0] = i_node_mass   # FX i-node
         m[1, 1] = i_node_mass   # FY i-node
@@ -454,18 +555,18 @@ class Member3D():
 
         return m
 
-    def _calc_load_mass(self, mass_combo_name: str, mass_direction: str = 'Y', gravity: float = 1.0) -> float:
-        """ Calculates the total mass from a load combination in a specific local direction.
+    def _calc_load_mass(self, mass_combo_name: str, mass_direction: str = 'Y', gravity: float = 1.0) -> list[float]:
+        """ Calculates the total mass from a load combination in a specific global direction.
 
         :param mass_combo_name: Name of the load combination to use for mass calculation.
         :type mass_combo_name: str
-        :param mass_direction: Local direction component to extract: 'X', 'Y', or 'Z'. Defaults to 'Y'.
+        :param mass_direction: Global direction component to extract: 'X', 'Y', or 'Z'. Defaults to 'Y'.
         :type mass_direction: str, optional
         :param gravity: The acceleration due to gravity used for load to mass conversion. Defaults to 1.0.
         :type gravity: float, optional
         :raises NameError: Occurs if `mass_combo_name` is invalid.
-        :return: Total mass in the specified local direction (absolute value) and it's location along the member
-        :rtype: List[float, float]
+        :return: Total mass in the specified global direction (absolute value) and its location along the member.
+        :rtype: list[float]
         """
 
         # Get the mass load combination
@@ -478,7 +579,7 @@ class Member3D():
         sum_force = 0.0
         sum_force_x = 0.0
 
-        # Get the transformation matrix once for efficiency
+        # T maps global components to local components; its transpose maps local to global.
         T_local = self.T()[:3, :3]  # 3x3 rotation matrix
 
         # Define vector for the mass direction
@@ -504,22 +605,16 @@ class Member3D():
 
                     # Convert the point load to a global vector
                     if load_dir == 'Fx':
-                        P_global = T_local.T() @ array([P, 0, 0]) @ T_local
-                        P_global = T_local.T() @ array([P, 0, 0]) @ T_local
+                        P_global = T_local.T @ array([P, 0, 0])
                     elif load_dir == 'Fy':
-                        P_global = T_local.T() @ array([0, P, 0]) @ T_local
-                        P_global = T_local.T() @ array([0, P, 0]) @ T_local
+                        P_global = T_local.T @ array([0, P, 0])
                     elif load_dir == 'Fz':
-                        P_global = T_local.T() @ array([0, 0, P]) @ T_local
-                        P_global = T_local.T() @ array([0, 0, P]) @ T_local
+                        P_global = T_local.T @ array([0, 0, P])
                     elif load_dir == 'FX':
-                        P_global = array([P, 0, 0])
                         P_global = array([P, 0, 0])
                     elif load_dir == 'FY':
                         P_global = array([0, P, 0])
-                        P_global = array([0, P, 0])
                     elif load_dir == 'FZ':
-                        P_global = array([0, 0, P])
                         P_global = array([0, 0, P])
                     else:
                         # Assume zero for any other load directions
@@ -552,14 +647,14 @@ class Member3D():
 
                         # Convert the distributed load to a global vector
                         if load_dir == 'Fx':
-                            w1_global = T_local.T() @ array([w1, 0, 0]) @ T_local
-                            w2_global = T_local.T() @ array([w2, 0, 0]) @ T_local
+                            w1_global = T_local.T @ array([w1, 0, 0])
+                            w2_global = T_local.T @ array([w2, 0, 0])
                         elif load_dir == 'Fy':
-                            w1_global = T_local.T() @ array([0, w1, 0]) @ T_local
-                            w2_global = T_local.T() @ array([0, w2, 0]) @ T_local
+                            w1_global = T_local.T @ array([0, w1, 0])
+                            w2_global = T_local.T @ array([0, w2, 0])
                         elif load_dir == 'Fz':
-                            w1_global = T_local.T() @ array([0, 0, w1]) @ T_local
-                            w2_global = T_local.T() @ array([0, 0, w2]) @ T_local
+                            w1_global = T_local.T @ array([0, 0, w1])
+                            w2_global = T_local.T @ array([0, 0, w2])
                         elif load_dir == 'FX':
                             w1_global = array([w1, 0, 0])
                             w2_global = array([w2, 0, 0])
@@ -582,12 +677,12 @@ class Member3D():
                         avg_load = (w1_m_comp + w2_m_comp)/2
                         sum_force += factor*avg_load*length_loaded
 
-                        # Identify the point through which the load acts
-                        sum_force_x += factor*avg_load*(w2 - w1)*(w1_m_comp*(x2 - x1)**2/2
-                                                                  + 0.5*(w2_m_comp - w1_m_comp)*(x2 - x1)**2*(2/3))
+                        # Add the first moment of the linearly varying projected load.
+                        sum_force_x += factor*length_loaded/6*((2*x1 + x2)*w1_m_comp
+                                                               + (x1 + 2*x2)*w2_m_comp)
 
         # Identify the load's center of gravity
-        if sum_force_x != 0.0:
+        if sum_force != 0.0:
             total_x = sum_force_x/sum_force
         else:
             total_x = self.L()/2
@@ -667,6 +762,13 @@ class Member3D():
         Returns the `lambda` vector used in pushover analysis.
 
         `lambda` is a vector representing the magnitude of the plastic deformations in the member.
+        It has one value per end (i-end first): how much that hinge deforms plastically during
+        the load step (Equation 10.14 of `Matrix Structural Analysis, 2nd Edition`).
+
+        A positive value means the hinge is still yielding. A negative value is physically
+        impossible for a hinge: it would mean the hinge "un-yields". It signals that the force
+        point is moving back inside the yield surface, so the end is unloading elastically and
+        should be treated as elastic for this step (Section 10.2.1).
 
         :param model_Delta_D: The change in the global displacement vector calculated from the latest load step
         :type model_Delta_D: ndarray
@@ -679,6 +781,9 @@ class Member3D():
         :return: The lambda vector
         :rtype: NDArray[float64]
         """
+
+        if not self.active[combo_name]:
+            return zeros((2, 1))
 
         # Obtain the change in the member's end displacements from the calculated displacement change vector
         Delta_D = array([model_Delta_D[self.i_node.ID*6 + 0],
@@ -697,24 +802,17 @@ class Member3D():
         # Convert the global changes in displacement to local coordinates
         Delta_d = self.T() @ Delta_D
 
-        # Get the elastic local stiffness matrix (includeing goemetric stiffness)
-        d_total = self.d(combo_name)  # Total displacements acting on the member at the current load stp
-        delta_dx_total = d_total[6, 0] - d_total[0, 0]  # Change in displacement across the lenght of the member
-        P = self.section.A*self.material.E/self.L()*delta_dx_total  # Axial load acting on the member at the current load step
-        ke = self.k() + self.kg(P)  # Elastic stiffness (including geometric stiffness)
+        # Get the elastic local stiffness matrix, optionally including geometric stiffness
+        P = self._axial_force_nonlin(combo_name)
+        ke = self.ke()
 
-        # Get the gradient to the failure surface at at each end of the element
-        if self.section is None:
-            raise Exception(f'Nonlinear material analysis requires member sections to be defined. A section definition is missing for element {self.name}.')
-        else:
-            Gi = self.section.G(self._fxi, self._myi, self._mzi)
-            Gj = self.section.G(self._fxj, self._myj, self._mzj)
+        if getattr(self.model, '_pushover_P_Delta', False):
+            ke = ke + self.kg(P)
 
-        # Combine the gradients for the i and j-nodes
-        zeros_array = zeros((6, 1))
-        Gi = vstack((Gi, zeros_array))
-        Gj = vstack((zeros_array, Gj))
-        G = hstack((Gi, Gj))
+        # Get the gradient to the yield surface at each plastic end of the element. Ends that are
+        # elastic, or that have already been flagged as unloading during this load step, have a
+        # null gradient and therefore a zero plastic deformation.
+        G = self._hinge_gradients(combo_name)
 
         # Check if all terms in [G] are zero
         if allclose(G, 0, atol=1e-14):
@@ -734,27 +832,39 @@ class Member3D():
         :rtype: NDArray[float64]
         """
 
-        # Get the lists of unreleased and released degree of freedom indices
-        R1_indices, R2_indices = self._partition_D()
+        self._check_geometry()
+        if combo_name in self._cached_fer:
+            return self._cached_fer[combo_name]
 
-        # Partition the local stiffness matrix and local fixed end reaction vector
-        k11, k12, k21, k22 = self._partition(self._k_unc())
+        # Apex: with no end releases there is nothing to condense
+        if not any(self.Releases):
+            fer_condensed = self._fer_unc(combo_name)
+            self._cached_fer[combo_name] = fer_condensed
+            return fer_condensed
+
+        # Apex: k12 @ inv(k22) depends only on geometry, so it is computed once, not per combo
+        if self._cached_k12_k22inv is None:
+            k11, k12, k21, k22 = self._partition(self._ke_unc())
+            self._cached_k12_k22inv = matmul(k12, inv(k22))
+
+        # Partition the local fixed end reaction vector
         fer1, fer2 = self._partition(self._fer_unc(combo_name))
 
         # Calculate the condensed fixed end reaction vector
-        ferCondensed = subtract(fer1, matmul(matmul(k12, inv(k22)), fer2))
+        fer_condensed = subtract(fer1, matmul(self._cached_k12_k22inv, fer2))
 
         # Expand the condensed fixed end reaction vector
         i = 0
         for DOF in self.Releases:
 
             if DOF == True:
-                ferCondensed = insert(ferCondensed, i, 0, axis=0)
+                fer_condensed = insert(fer_condensed, i, 0, axis=0)
 
             i += 1
 
         # Return the fixed end reaction vector
-        return ferCondensed
+        self._cached_fer[combo_name] = fer_condensed
+        return fer_condensed
 
     def _fer_unc(self, combo_name:str = 'Combo 1') -> NDArray[float64]:
         """
@@ -854,41 +964,70 @@ class Member3D():
             m22 = unp_matrix[R2_indices, :][:, R2_indices]
             return  m11, m12, m21, m22
 
-    def f(self, combo_name: str='Combo 1', push_combo: str = None, step_num: int = None) -> NDArray[float64]:
+    def f(self, combo_name: str='Combo 1', Delta_d: NDArray[float64]=None, Delta_fer: NDArray[float64]=None) -> NDArray[float64]:
         """Returns the member's local end force vector for the given load combination.
 
         :param combo_name: The load combination to get the local end for vector for. Defaults to 'Combo 1'.
         :type combo_name: str, optional
+        :param Delta_d: The member's local displacement vector for a load step. Only used for nonlinear pushover analysis.
+        :type Delta_d: NDArray[float64]
+        :param Delta_fer: The member's fixed end reaction vector for a load step. Only used for nonlinear pushover analysis.
+        :type Delta_fer: NDArray[float64]
         :return: The member's local end force vector for the given load combination.
         :rtype: array
         """
 
+        # Inactive members have zero stiffness, so only their fixed end reactions remain
+        is_active = self.active.get(combo_name, True)
+
         # Calculate and return the member's local end force vector
         if self.model.solution == 'P-Delta':
 
-            # Back-calculate the axial force on the member from the axial strain
-            P = (self.d(combo_name)[6, 0] - self.d(combo_name)[0, 0])*self.section.A*self.material.E/self.L()
+            # Back-calculate the axial force on the member from the axial strain. An inactive member has no stiffness and so no geometric stiffness either.
+            if is_active:
+                P = (self.d(combo_name)[6, 0] - self.d(combo_name)[0, 0])*self.section.A*self.material.E/self.L()
+            else:
+                P = 0.0
 
-            return add(matmul(add(self.k(), self.kg(P)), self.d(combo_name)), self.fer(combo_name))
+            return add(matmul(add(self.ke(combo_name), self.kg(P)), self.d(combo_name)), self.fer(combo_name))
 
-        # Check for a pushover analysis
-        elif push_combo is not None and step_num is not None:
+        # Check for a pushover analysis. During post-processing `moment()`, `shear()`, etc.
+        # call this method without explicitly passing `push_combo` and `step_num`, so pull the
+        # accepted step information back from the model when needed.
+        elif self.model.solution == 'Pushover':
 
-            # Calculate the axial force on the member from the latest elasto-plastic member end forces
-            P = self._fxi
+            # Post-processing calls this method without incremental load-step data,
+            # so return the accepted accumulated local end-force state.
+            if Delta_d is None or Delta_fer is None:
+                return self.f_nonlin[combo_name].reshape(12, 1)
 
-            # Calculate the total stiffness matrix
-            kt = self.k() + self.kg(P) + self.km(combo_name)
+            # Calculate the average axial force on the member from the latest elasto-plastic member end forces.
+            P = self._axial_force_nonlin(combo_name)
 
-            # Calculate the fixed end reaction vector for this load step
-            fer = self.fer(combo_name) + self.fer(push_combo)*step_num
+            # Calculate the total local stiffness matrix. Geometric stiffness is only included
+            # when the active pushover analysis has explicitly opted into P-Delta behavior.
+            k = self.ke(combo_name)
 
-            # Retern the new member end forces
-            return kt @ self.d(combo_name) + fer
+            # The plastic reduction and geometric terms only apply to a member that has stiffness
+            if is_active:
+                k = k + self.km(combo_name)
+
+                if getattr(self.model, '_pushover_P_Delta', False):
+                    k = k + self.kg(P)
+
+            # Calculate and return the change in the member's local end forces for this load step.
+            # A pushover analysis is incremental: the member's stiffness changes as hinges form, so
+            # forces can't be found from the total displacements in one go. Instead each step's
+            # force change is found from that step's displacement change and the stiffness at the
+            # time, and the changes are added up as the analysis proceeds.
+            return k @ Delta_d + Delta_fer
 
         else:
-
-            return self.k() @ self.d(combo_name) + self.fer(combo_name)
+            if combo_name in self._cached_f:
+                return self._cached_f[combo_name]
+            result = self.ke(combo_name) @ self.d(combo_name) + self.fer(combo_name)
+            self._cached_f[combo_name] = result
+            return result
 
     def d(self, combo_name='Combo 1') -> NDArray[float64]:
         """
@@ -901,13 +1040,21 @@ class Member3D():
         """
 
         # Calculate and return the local displacement vector
-        return self.T() @ self.D(combo_name)
+        if combo_name in self._cached_d:
+            return self._cached_d[combo_name]
+        result = self.T() @ self.D(combo_name)
+        self._cached_d[combo_name] = result
+        return result
 
-    # Transformation matrix
     def T(self) -> NDArray[float64]:
         """
         Returns the transformation matrix for the member.
         """
+
+        self._check_geometry()
+        if self._cached_T is not None:
+            return self._cached_T
+
 
         # Get the global coordinates for the two ends
         Xi = self.i_node.X
@@ -1007,10 +1154,22 @@ class Member3D():
         transMatrix[6:9, 6:9] = dirCos
         transMatrix[9:12, 9:12] = dirCos
 
+        self._cached_T = transMatrix
         return transMatrix
 
-    # Member global stiffness matrix
-    def K(self) -> NDArray[float64]:
+    def T_inv(self) -> NDArray[float64]:
+        """
+        Returns the inverse of the transformation matrix for the member (cached for performance).
+        For orthogonal transformation matrices, the inverse equals the transpose.
+        """
+        if self._cached_T_inv is not None:
+            return self._cached_T_inv
+
+        # For orthogonal matrices, transpose equals inverse (much faster than inv())
+        self._cached_T_inv = self.T().T
+        return self._cached_T_inv
+
+    def Ke(self) -> NDArray[float64]:
         """Returns the global elastic stiffness matrix for the member.
 
         :return: The global elastic stiffness matrix for the member.
@@ -1018,7 +1177,7 @@ class Member3D():
         """
 
         # Calculate and return the stiffness matrix in global coordinates
-        return matmul(matmul(inv(self.T()), self.k()), self.T())
+        return matmul(matmul(self.T().T, self.ke()), self.T())
 
     def Kg(self, P: float=0.0):
         """Returns the global geometric stiffness matrix for the member. Used for P-Delta analysis.
@@ -1030,7 +1189,7 @@ class Member3D():
         """
 
         # Calculate and return the geometric stiffness matrix in global coordinates
-        return matmul(matmul(inv(self.T()), self.kg(P)), self.T())
+        return matmul(matmul(self.T().T, self.kg(P)), self.T())
 
     def Km(self, combo_name: str) -> NDArray[float64]:
         """Returns the global plastic reduction matrix for the member. Used to modify member behavior for plastic hinges at the ends.
@@ -1042,7 +1201,7 @@ class Member3D():
         """
 
         # Calculate and return the plastic reduction matrix in global coordinates
-        return matmul(matmul(inv(self.T()), self.km(combo_name)), self.T())
+        return matmul(matmul(self.T().T, self.km(combo_name)), self.T())
 
     def F(self, combo_name: str='Combo 1') -> NDArray[float64]:
         """
@@ -1050,7 +1209,7 @@ class Member3D():
         """
 
         # Calculate and return the global force vector
-        return matmul(inv(self.T()), self.f(combo_name))
+        return matmul(self.T().T, self.f(combo_name))
 
     def FER(self, combo_name: str = 'Combo 1') -> NDArray[float64]:
         """
@@ -1063,7 +1222,7 @@ class Member3D():
         """
 
         # Calculate and return the fixed end reaction vector
-        return matmul(inv(self.T()), self.fer(combo_name))
+        return matmul(self.T().T, self.fer(combo_name))
 
     def D(self, combo_name: str = 'Combo 1') -> NDArray[float64]:
         """
@@ -1079,19 +1238,15 @@ class Member3D():
         # Initialize the displacement vector
         D = zeros((12, 1))
 
-        # TODO: I'm not sure this next block is the best way to handle inactive members - need to review
-        # Read in the global displacements from the nodes
-        # Apply axial displacements only if the member is active
-        if self.active[combo_name] == True:
-            D[0, 0] = self.i_node.DX[combo_name]
-            D[6, 0] = self.j_node.DX[combo_name]
-
-        # Apply the remaining displacements
+        # Read all global displacements from the end nodes, whether or not the
+        # member is active. Activity controls force contribution, not kinematics.
+        D[0, 0] = self.i_node.DX[combo_name]
         D[1, 0] = self.i_node.DY[combo_name]
         D[2, 0] = self.i_node.DZ[combo_name]
         D[3, 0] = self.i_node.RX[combo_name]
         D[4, 0] = self.i_node.RY[combo_name]
         D[5, 0] = self.i_node.RZ[combo_name]
+        D[6, 0] = self.j_node.DX[combo_name]
         D[7, 0] = self.j_node.DY[combo_name]
         D[8, 0] = self.j_node.DZ[combo_name]
         D[9, 0] = self.j_node.RX[combo_name]
@@ -1117,44 +1272,37 @@ class Member3D():
             The name of the load combination to get the results for (not the load combination itself).
         """
 
-        # Only calculate results if the member is currently active
-        if self.active[combo_name]:
+        # Segment the member if necessary
+        if self._solved_combo is None or combo_name != self._solved_combo.name:
+            self._segment_member(combo_name)
+            self._solved_combo = self.model.load_combos[combo_name]
 
-            # Segment the member if necessary
-            if self._solved_combo is None or combo_name != self._solved_combo.name:
-                self._segment_member(combo_name)
-                self._solved_combo = self.model.load_combos[combo_name]
+        # Check which direction is of interest
+        if Direction == 'Fy':
 
-            # Check which direction is of interest
-            if Direction == 'Fy':
+            # Check which segment 'x' falls on
+            for segment in self.SegmentsZ:
+                if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
+                    return segment.shear(x - segment.x1)
 
-                # Check which segment 'x' falls on
-                for segment in self.SegmentsZ:
-                    if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
-                        return segment.Shear(x - segment.x1)
+            if isclose(x, self.L()):
+                lastIndex = len(self.SegmentsZ) - 1
+                return self.SegmentsZ[lastIndex].shear(x - self.SegmentsZ[lastIndex].x1)
 
-                if isclose(x, self.L()):
-                    lastIndex = len(self.SegmentsZ) - 1
-                    return self.SegmentsZ[lastIndex].Shear(x - self.SegmentsZ[lastIndex].x1)
+        elif Direction == 'Fz':
 
-            elif Direction == 'Fz':
+            for segment in self.SegmentsY:
 
-                for segment in self.SegmentsY:
+                if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
 
-                    if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
+                    return segment.shear(x - segment.x1)
 
-                        return segment.Shear(x - segment.x1)
+            if isclose(x, self.L()):
 
-                if isclose(x, self.L()):
+                lastIndex = len(self.SegmentsY) - 1
+                return self.SegmentsY[lastIndex].shear(x - self.SegmentsY[lastIndex].x1)
 
-                    lastIndex = len(self.SegmentsY) - 1
-                    return self.SegmentsY[lastIndex].Shear(x - self.SegmentsY[lastIndex].x1)
-
-        else:
-
-            return 0
-
-    def max_shear(self, Direction: Literal['Fy', 'Fz'], combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def max_shear(self, Direction: Literal['Fy', 'Fz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum shear force in the member for the specified direction
         and load combination(s).
@@ -1174,16 +1322,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The maximum shear value in the specified direction for the given
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
-
-        Notes
-        -----
-        - Unlike moments, shear does not depend on P-Delta effects.
-        - Automatically segments the member if it has not yet been segmented
-        for a load combination.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum shear value.
+            If a list of tags is provided, returns a tuple of the maximum shear
+            value and the name of the governing load combination.
         """
         # Normalize input: single name vs list of tags
         if isinstance(combo_tags, str):
@@ -1192,15 +1334,13 @@ class Member3D():
             # Filter combos that contain *any* of the given tags
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         Vmax_global = None  # will store the global maximum across combos
+        governing_combo = None
 
         for combo_name in combo_names:
-            # Skip inactive combos
-            if not self.active.get(combo_name, False):
-                continue
 
             # If member not yet segmented for this combo, do it
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1219,11 +1359,16 @@ class Member3D():
             # Update global maximum
             if Vmax_global is None or Vmax > Vmax_global:
                 Vmax_global = Vmax
+                governing_combo = combo_name
 
-        # Return 0 if no valid combos were found
-        return Vmax_global if Vmax_global is not None else 0
+        # Return result
+        if Vmax_global is None:
+            Vmax_global = 0
+        if isinstance(combo_tags, list):
+            return (Vmax_global, governing_combo)
+        return Vmax_global
 
-    def min_shear(self, Direction: Literal['Fy', 'Fz'], combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def min_shear(self, Direction: Literal['Fy', 'Fz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum shear force in the member for the specified direction
         and load combination(s).
@@ -1243,16 +1388,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The minimum shear value in the specified direction for the given
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
-
-        Notes
-        -----
-        - Unlike moments, shear does not depend on P-Delta effects.
-        - Automatically segments the member if it has not yet been segmented
-        for a load combination.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum shear value.
+            If a list of tags is provided, returns a tuple of the minimum shear
+            value and the name of the governing load combination.
         """
         # Normalize input: single name vs list of tags
         if isinstance(combo_tags, str):
@@ -1261,15 +1400,13 @@ class Member3D():
             # Filter combos that contain *any* of the given tags
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         Vmin_global = None  # will store the global minimum across combos
+        governing_combo = None
 
         for combo_name in combo_names:
-            # Skip inactive combos
-            if not self.active.get(combo_name, False):
-                continue
 
             # If member not yet segmented for this combo, do it
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1288,46 +1425,73 @@ class Member3D():
             # Update global minimum
             if Vmin_global is None or Vmin < Vmin_global:
                 Vmin_global = Vmin
+                governing_combo = combo_name
 
-        # Return 0 if no valid combos were found
-        return Vmin_global if Vmin_global is not None else 0
+        # Return result
+        if Vmin_global is None:
+            Vmin_global = 0
+        if isinstance(combo_tags, list):
+            return (Vmin_global, governing_combo)
+        return Vmin_global
 
-    def plot_shear(self, Direction: Literal['Fy', 'Fz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_shear(self, Direction: Literal['Fy', 'Fz'], combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                   figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the shear diagram for the member
+        Plots the shear diagram for the member.
 
         Parameters
         ----------
         Direction : string
-            The direction in which to find the moment. Must be one of the following:
+            The direction in which to plot the shear force. Must be one of the following:
                 'Fy' = Shear acting on the local y-axis.
                 'Fz' = Shear acting on the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
-
-        # Segment the member if necessary
-        if self._solved_combo is None or combo_name != self._solved_combo.name:
-            self._segment_member(combo_name)
-            self._solved_combo = self.model.load_combos[combo_name]
 
         # Import 'pyplot' if not already done
         if Member3D.__plt is None:
             from matplotlib import pyplot as plt
             Member3D.__plt = plt
 
-        fig, ax = Member3D.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = Member3D.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        x, V = self.shear_array(Direction, n_points, combo_name)
+        if len(combo_names) == 1:
+            # Segment the member if necessary
+            if self._solved_combo is None or combo_names[0] != self._solved_combo.name:
+                self._segment_member(combo_names[0])
+                self._solved_combo = self.model.load_combos[combo_names[0]]
+            x, V = self.shear_array(Direction, n_points, combo_names[0])
+            ax.plot(x, V)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, V = self.shear_array(Direction, n_points, name)
+                env_max = V if env_max is None else maximum(env_max, V)
+                env_min = V if env_min is None else minimum(env_min, V)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        Member3D.__plt.plot(x, V)
-        Member3D.__plt.ylabel('Shear')
-        Member3D.__plt.xlabel('Location')
-        Member3D.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel(f'Shear ({Direction})')
+        ax.set_xlabel('Location')
         Member3D.__plt.show()
 
     def shear_array(self, Direction: Literal['Fy', 'Fz'], n_points: int, combo_name='Combo 1', x_array=None) -> NDArray[float64]:
@@ -1387,56 +1551,52 @@ class Member3D():
             The name of the load combination to get the results for (not the load combination itself).
         """
 
-        # Only calculate results if the member is currently active
-        if self.active[combo_name]:
+        # Segment the member if necessary
+        if self._solved_combo is None or combo_name != self._solved_combo.name:
+            self._segment_member(combo_name)
+            self._solved_combo = self.model.load_combos[combo_name]
 
-            # Segment the member if necessary
-            if self._solved_combo is None or combo_name != self._solved_combo.name:
-                self._segment_member(combo_name)
-                self._solved_combo = self.model.load_combos[combo_name]
+        # Determine if a P-Delta analysis has been run
+        if self.model.solution == 'P-Delta':
+            # Include P-little-delta effects in the moment results
+            P_delta = True
+        elif self.model.solution == 'Pushover':
+            # Only include P-little-delta effects when the pushover step opted into P-Delta
+            P_delta = getattr(self.model, '_pushover_P_Delta', False)
+        else:
+            # Do not include P-little delta effects in the moment results
+            P_delta = False
 
-            # Determine if a P-Delta analysis has been run
-            if self.model.solution == 'P-Delta' or self.model.solution == 'Pushover':
-                # Include P-little-delta effects in the moment results
-                P_delta = True
-            else:
-                # Do not include P-little delta effects in the moment results
-                P_delta = False
+        # Check which axis is of interest
+        if Direction == 'My':
 
-            # Check which axis is of interest
-            if Direction == 'My':
+            # Check which segment 'x' falls on
+            for segment in self.SegmentsY:
 
-                # Check which segment 'x' falls on
-                for segment in self.SegmentsY:
+                if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
 
-                    if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
+                    return segment.moment(x - segment.x1, P_delta)
 
-                        return segment.moment(x - segment.x1, P_delta)
+            if isclose(x, self.L()):
 
-                if isclose(x, self.L()):
+                return self.SegmentsY[-1].moment(x - self.SegmentsY[-1].x1, P_delta)
 
-                    return self.SegmentsY[-1].moment(x - self.SegmentsY[-1].x1, P_delta)
+        elif Direction == 'Mz':
 
-            elif Direction == 'Mz':
+            for segment in self.SegmentsZ:
 
-                for segment in self.SegmentsZ:
+                if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
 
-                    if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
+                    return segment.moment(x - segment.x1, P_delta)
 
-                        return segment.moment(x - segment.x1, P_delta)
+            if isclose(x, self.L()):
 
-                if isclose(x, self.L()):
-
-                    return self.SegmentsZ[-1].moment(x - self.SegmentsZ[-1].x1, P_delta)
-
-            else:
-                raise ValueError(f"Direction must be 'My' or 'Mz'. {Direction} was given.")
+                return self.SegmentsZ[-1].moment(x - self.SegmentsZ[-1].x1, P_delta)
 
         else:
+            raise ValueError(f"Direction must be 'My' or 'Mz'. {Direction} was given.")
 
-            return 0
-
-    def max_moment(self, Direction: Literal['My', 'Mz'], combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def max_moment(self, Direction: Literal['My', 'Mz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum bending moment in the member for the specified direction
         and load combination(s).
@@ -1456,16 +1616,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The maximum moment value in the specified direction for the given
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
-
-        Notes
-        -----
-        - Includes P-Delta effects if the model's solution is 'P-Delta' or 'Pushover'.
-        - Automatically segments the member if it has not yet been segmented
-        for a load combination.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum moment value.
+            If a list of tags is provided, returns a tuple of the maximum moment
+            value and the name of the governing load combination.
         """
         # Normalize input: single name vs list of tags
         if isinstance(combo_tags, str):
@@ -1474,18 +1628,21 @@ class Member3D():
             # Filter combos that contain *any* of the given tags
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         Mmax_global = None  # will store the global maximum across combos
+        governing_combo = None
 
         for combo_name in combo_names:
-            # Skip inactive combos
-            if not self.active.get(combo_name, False):
-                continue
 
-            # Determine if P-Delta (or Pushover) effects should be included
-            P_delta = self.model.solution in ('P-Delta', 'Pushover')
+            # Determine if P-Delta effects should be included
+            if self.model.solution == 'P-Delta':
+                P_Delta = True
+            elif self.model.solution == 'Pushover':
+                P_Delta = getattr(self.model, '_pushover_P_Delta', False)
+            else:
+                P_Delta = False
 
             # If member not yet segmented for this combo, do it
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1499,16 +1656,21 @@ class Member3D():
                 continue
 
             # Get the maximum moment for this combo
-            Mmax = max(segment.max_moment() for segment in segments)
+            Mmax = max(segment.max_moment(P_Delta) for segment in segments)
 
             # Update global maximum
             if Mmax_global is None or Mmax > Mmax_global:
                 Mmax_global = Mmax
+                governing_combo = combo_name
 
-        # Return 0 if no valid combos were found
-        return Mmax_global if Mmax_global is not None else 0
+        # Return result
+        if Mmax_global is None:
+            Mmax_global = 0
+        if isinstance(combo_tags, list):
+            return (Mmax_global, governing_combo)
+        return Mmax_global
 
-    def min_moment(self, Direction: Literal['My', 'Mz'], combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def min_moment(self, Direction: Literal['My', 'Mz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum bending moment in the member for the specified direction
         and load combination(s).
@@ -1528,16 +1690,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The minimum moment value in the specified direction for the given
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
-
-        Notes
-        -----
-        - Includes P-Delta effects if the model's solution is 'P-Delta' or 'Pushover'.
-        - Automatically segments the member if it has not yet been segmented
-        for a load combination.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum moment value.
+            If a list of tags is provided, returns a tuple of the minimum moment
+            value and the name of the governing load combination.
         """
         # Normalize input: single name vs list of tags
         if isinstance(combo_tags, str):
@@ -1546,18 +1702,21 @@ class Member3D():
             # Filter combos that contain *any* of the given tags
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         Mmin_global = None  # will store the global minimum across combos
+        governing_combo = None
 
         for combo_name in combo_names:
-            # Skip inactive combos
-            if not self.active.get(combo_name, False):
-                continue
 
-            # Determine if P-Delta (or Pushover) effects should be included
-            P_delta = self.model.solution in ('P-Delta', 'Pushover')
+            # Determine if P-Delta effects should be included
+            if self.model.solution == 'P-Delta':
+                P_Delta = True
+            elif self.model.solution == 'Pushover':
+                P_Delta = getattr(self.model, '_pushover_P_Delta', False)
+            else:
+                P_Delta = False
 
             # If member not yet segmented for this combo, do it
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1571,19 +1730,24 @@ class Member3D():
                 continue
 
             # Get the minimum moment for this combo
-            Mmin = min(segment.min_moment(P_delta) for segment in segments)
+            Mmin = min(segment.min_moment(P_Delta) for segment in segments)
 
             # Update global minimum
             if Mmin_global is None or Mmin < Mmin_global:
                 Mmin_global = Mmin
+                governing_combo = combo_name
 
-        # Return 0 if no valid combos were found
-        return Mmin_global if Mmin_global is not None else 0
+        # Return result
+        if Mmin_global is None:
+            Mmin_global = 0
+        if isinstance(combo_tags, list):
+            return (Mmin_global, governing_combo)
+        return Mmin_global
 
-
-    def plot_moment(self, Direction: Literal['My', 'Mz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_moment(self, Direction: Literal['My', 'Mz'], combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                    figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the moment diagram for the member
+        Plots the moment diagram for the member.
 
         Parameters
         ----------
@@ -1591,36 +1755,56 @@ class Member3D():
             The direction in which to plot the moment. Must be one of the following:
                 'My' = Moment about the local y-axis.
                 'Mz' = moment about the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
-
-        # Segment the member if necessary
-        if self._solved_combo is None or combo_name != self._solved_combo.name:
-            self._segment_member(combo_name)
-            self._solved_combo = self.model.load_combos[combo_name]
 
         # Import 'pyplot' if not already done
         if Member3D.__plt is None:
             from matplotlib import pyplot as plt
             Member3D.__plt = plt
 
-        fig, ax = Member3D.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = Member3D.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        # Generate the moment diagram coordinates
-        x, M = self.moment_array(Direction, n_points, combo_name)
+        if len(combo_names) == 1:
+            # Segment the member if necessary
+            if self._solved_combo is None or combo_names[0] != self._solved_combo.name:
+                self._segment_member(combo_names[0])
+                self._solved_combo = self.model.load_combos[combo_names[0]]
+            x, M = self.moment_array(Direction, n_points, combo_names[0])
+            ax.plot(x, M)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, M = self.moment_array(Direction, n_points, name)
+                env_max = M if env_max is None else maximum(env_max, M)
+                env_min = M if env_min is None else minimum(env_min, M)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        Member3D.__plt.plot(x, M)
-        Member3D.__plt.ylabel('Moment')
-        Member3D.__plt.xlabel('Location')
-        Member3D.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel(f'Moment ({Direction})')
+        ax.set_xlabel('Location')
         Member3D.__plt.show()
 
-    def moment_array(self, Direction: Literal['My', 'Mz'], n_points: int, combo_name: str = 'Combo 1', x_array: Optional[NDArray[float64]] = None) -> NDArray[float64]:
+    def moment_array(self, Direction: Literal['My', 'Mz'], n_points: int, combo_name: str = 'Combo 1', x_array: NDArray[float64] | None = None) -> NDArray[float64]:
         """
         Returns the array of the moment in the member for the given direction
 
@@ -1644,9 +1828,12 @@ class Member3D():
             self._solved_combo = self.model.load_combos[combo_name]
 
         # Determine if a P-Delta analysis has been run
-        if self.model.solution == 'P-Delta' or self.model.solution == 'Pushover':
+        if self.model.solution == 'P-Delta':
             # Include P-little-delta effects in the moment results
             P_delta = True
+        elif self.model.solution == 'Pushover':
+            # Only include P-little-delta effects when the pushover step opted into P-Delta
+            P_delta = getattr(self.model, '_pushover_P_Delta', False)
         else:
             # Do not include P-little delta effects in the moment results
             P_delta = False
@@ -1687,28 +1874,21 @@ class Member3D():
             The name of the load combination to get the results for (not the load combination itself).
         """
 
-        # Only calculate results if the member is currently active
-        if self.active[combo_name]:
+        # Segment the member if necessary
+        if self._solved_combo is None or combo_name != self._solved_combo.name:
+            self._segment_member(combo_name)
+            self._solved_combo = self.model.load_combos[combo_name]
 
-            # Segment the member if necessary
-            if self._solved_combo is None or combo_name != self._solved_combo.name:
-                self._segment_member(combo_name)
-                self._solved_combo = self.model.load_combos[combo_name]
+        # Check which segment 'x' falls on
+        for segment in self.SegmentsX:
+            if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
+                return segment.torsion()
 
-            # Check which segment 'x' falls on
-            for segment in self.SegmentsX:
-                if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
-                    return segment.Torsion()
+            if isclose(x, self.L()):
+                lastIndex = len(self.SegmentsX) - 1
+                return self.SegmentsX[lastIndex].torsion()
 
-                if isclose(x, self.L()):
-                    lastIndex = len(self.SegmentsX) - 1
-                    return self.SegmentsX[lastIndex].Torsion()
-
-        else:
-
-            return 0
-
-    def max_torque(self, combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def max_torque(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum torsional moment in the member across the
         specified load combination(s).
@@ -1724,10 +1904,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The maximum torsional moment in the member for the specified
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum torsion value.
+            If a list of tags is provided, returns a tuple of the maximum torsion
+            value and the name of the governing load combination.
         """
         # Normalize input: single combo name or list of tags
         if isinstance(combo_tags, str):
@@ -1735,17 +1915,15 @@ class Member3D():
         else:
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         # Track global maximum torsion across all combos
         Tmax_global = None
+        governing_combo = None
 
         # Loop through each candidate combo
         for combo_name in combo_names:
-            # Skip if inactive for this combo
-            if not self.active.get(combo_name, False):
-                continue
 
             # Re-segment the member if necessary
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1757,17 +1935,21 @@ class Member3D():
                 continue
 
             # Get maximum torsion across all segments for this combo
-            Tmax = max(segment.MaxTorsion() for segment in self.SegmentsX)
+            Tmax = max(segment.max_torsion() for segment in self.SegmentsX)
 
             # Update global maximum
             if Tmax_global is None or Tmax > Tmax_global:
                 Tmax_global = Tmax
+                governing_combo = combo_name
 
-        # Return global maximum or 0 if nothing found
-        return Tmax_global if Tmax_global is not None else 0
+        # Return result
+        if Tmax_global is None:
+            Tmax_global = 0
+        if isinstance(combo_tags, list):
+            return (Tmax_global, governing_combo)
+        return Tmax_global
 
-
-    def min_torque(self, combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def min_torque(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum torsional moment in the member across the
         specified load combination(s).
@@ -1783,10 +1965,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The minimum torsional moment in the member for the specified
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum torsion value.
+            If a list of tags is provided, returns a tuple of the minimum torsion
+            value and the name of the governing load combination.
         """
         # Normalize input: single combo name or list of tags
         if isinstance(combo_tags, str):
@@ -1794,17 +1976,15 @@ class Member3D():
         else:
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         # Track global minimum torsion across all combos
         Tmin_global = None
+        governing_combo = None
 
         # Loop through each candidate combo
         for combo_name in combo_names:
-            # Skip if inactive for this combo
-            if not self.active.get(combo_name, False):
-                continue
 
             # Re-segment the member if necessary
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1816,47 +1996,74 @@ class Member3D():
                 continue
 
             # Get minimum torsion across all segments for this combo
-            Tmin = min(segment.MinTorsion() for segment in self.SegmentsX)
+            Tmin = min(segment.min_torsion() for segment in self.SegmentsX)
 
             # Update global minimum
             if Tmin_global is None or Tmin < Tmin_global:
                 Tmin_global = Tmin
+                governing_combo = combo_name
 
-        # Return global minimum or 0 if nothing found
-        return Tmin_global if Tmin_global is not None else 0
+        # Return result
+        if Tmin_global is None:
+            Tmin_global = 0
+        if isinstance(combo_tags, list):
+            return (Tmin_global, governing_combo)
+        return Tmin_global
 
-    def plot_torque(self, combo_name='Combo 1', n_points=20):
+    def plot_torque(self, combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                    figsize: tuple[float, float] = (7, 3)) -> None:
         """
         Plots the torque diagram for the member.
 
-        Paramters
-        ---------
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        Parameters
+        ----------
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
-
-        # Segment the member if necessary
-        if self._solved_combo is None or combo_name != self._solved_combo.name:
-            self._segment_member(combo_name)
-            self._solved_combo = self.model.load_combos[combo_name]
 
         # Import 'pyplot' if not already done
         if Member3D.__plt is None:
             from matplotlib import pyplot as plt
             Member3D.__plt = plt
 
-        fig, ax = Member3D.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = Member3D.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        x, T = self.torque_array(n_points, combo_name)
+        if len(combo_names) == 1:
+            # Segment the member if necessary
+            if self._solved_combo is None or combo_names[0] != self._solved_combo.name:
+                self._segment_member(combo_names[0])
+                self._solved_combo = self.model.load_combos[combo_names[0]]
+            x, T = self.torque_array(n_points, combo_names[0])
+            ax.plot(x, T)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, T = self.torque_array(n_points, name)
+                env_max = T if env_max is None else maximum(env_max, T)
+                env_min = T if env_min is None else minimum(env_min, T)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        Member3D.__plt.plot(x, T)
-        Member3D.__plt.ylabel('Torsional Moment (Warping Torsion Not Included)') # Torsion results are for pure torsion. Torsional warping has not been considered
-        Member3D.__plt.xlabel('Location')
-        Member3D.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel('Torsional Moment (Mx; Warping Torsion Not Included)')
+        ax.set_xlabel('Location')
         Member3D.__plt.show()
 
     def torque_array(self, n_points, combo_name='Combo 1', x_array = None) -> NDArray[float64]:
@@ -1900,28 +2107,21 @@ class Member3D():
             The name of the load combination to get the results for (not the load combination itself).
         """
 
-        # Only calculate results if the member is currently active
-        if self.active[combo_name]:
+        # Segment the member if necessary
+        if self._solved_combo is None or combo_name != self._solved_combo.name:
+            self._segment_member(combo_name)
+            self._solved_combo = self.model.load_combos[combo_name]
 
-            # Segment the member if necessary
-            if self._solved_combo is None or combo_name != self._solved_combo.name:
-                self._segment_member(combo_name)
-                self._solved_combo = self.model.load_combos[combo_name]
+        # Check which segment 'x' falls on
+        for segment in self.SegmentsZ:
+            if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
+                return segment.axial(x - segment.x1)
 
-            # Check which segment 'x' falls on
-            for segment in self.SegmentsZ:
-                if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
-                    return segment.axial(x - segment.x1)
+            if isclose(x, self.L()):
+                lastIndex = len(self.SegmentsZ) - 1
+                return self.SegmentsZ[lastIndex].axial(x - self.SegmentsZ[lastIndex].x1)
 
-                if isclose(x, self.L()):
-                    lastIndex = len(self.SegmentsZ) - 1
-                    return self.SegmentsZ[lastIndex].axial(x - self.SegmentsZ[lastIndex].x1)
-
-        else:
-
-            return 0
-
-    def max_axial(self, combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def max_axial(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum axial force in the member across the specified
         load combination(s).
@@ -1937,10 +2137,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The maximum axial force in the member for the specified
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum axial value.
+            If a list of tags is provided, returns a tuple of the maximum axial
+            value and the name of the governing load combination.
         """
         # Normalize input: if a string is passed, treat it as a single combo name
         if isinstance(combo_tags, str):
@@ -1949,17 +2149,15 @@ class Member3D():
             # If tags are provided, gather all combos that match ANY of the tags
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         # Track the global maximum axial force across all combos
         Pmax_global = None
+        governing_combo = None
 
         # Loop through each candidate combo
         for combo_name in combo_names:
-            # Skip if the member is inactive for this combo
-            if not self.active.get(combo_name, False):
-                continue
 
             # Re-segment the member if this combo hasn’t been solved yet
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -1976,11 +2174,16 @@ class Member3D():
             # Update the global maximum
             if Pmax_global is None or Pmax > Pmax_global:
                 Pmax_global = Pmax
+                governing_combo = combo_name
 
-        # Return the global maximum, or 0 if nothing was found
-        return Pmax_global if Pmax_global is not None else 0
+        # Return result
+        if Pmax_global is None:
+            Pmax_global = 0
+        if isinstance(combo_tags, list):
+            return (Pmax_global, governing_combo)
+        return Pmax_global
 
-    def min_axial(self, combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def min_axial(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum axial force in the member across the specified
         load combination(s).
@@ -1996,10 +2199,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The minimum axial force in the member for the specified
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations or if no segments are available.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum axial value.
+            If a list of tags is provided, returns a tuple of the minimum axial
+            value and the name of the governing load combination.
         """
         # Normalize input: if a string is passed, treat it as a single combo name
         if isinstance(combo_tags, str):
@@ -2008,17 +2211,15 @@ class Member3D():
             # If tags are provided, gather all combos that match ANY of the tags
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         # Track the global minimum axial force across all combos
         Pmin_global = None
+        governing_combo = None
 
         # Loop through each candidate combo
         for combo_name in combo_names:
-            # Skip if the member is inactive for this combo
-            if not self.active.get(combo_name, False):
-                continue
 
             # Re-segment the member if this combo hasn’t been solved yet
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -2035,45 +2236,72 @@ class Member3D():
             # Update the global minimum
             if Pmin_global is None or Pmin < Pmin_global:
                 Pmin_global = Pmin
+                governing_combo = combo_name
 
-        # Return the global minimum, or 0 if nothing was found
-        return Pmin_global if Pmin_global is not None else 0
+        # Return result
+        if Pmin_global is None:
+            Pmin_global = 0
+        if isinstance(combo_tags, list):
+            return (Pmin_global, governing_combo)
+        return Pmin_global
 
-    def plot_axial(self, combo_name: str = 'Combo 1', n_points=20) -> None:
+    def plot_axial(self, combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                   figsize: tuple[float, float] = (7, 3)) -> None:
         """
         Plots the axial force diagram for the member.
 
         Parameters
         ----------
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
-
-        # Segment the member if necessary
-        if self._solved_combo is None or combo_name != self._solved_combo.name:
-            self._segment_member(combo_name)
-            self._solved_combo = self.model.load_combos[combo_name]
 
         # Import 'pyplot' if not already done
         if Member3D.__plt is None:
             from matplotlib import pyplot as plt
             Member3D.__plt = plt
 
-        fig, ax = Member3D.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = Member3D.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        x, P = self.axial_array(n_points, combo_name)
+        if len(combo_names) == 1:
+            # Segment the member if necessary
+            if self._solved_combo is None or combo_names[0] != self._solved_combo.name:
+                self._segment_member(combo_names[0])
+                self._solved_combo = self.model.load_combos[combo_names[0]]
+            x, P = self.axial_array(n_points, combo_names[0])
+            ax.plot(x, P)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, P = self.axial_array(n_points, name)
+                env_max = P if env_max is None else maximum(env_max, P)
+                env_min = P if env_min is None else minimum(env_min, P)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        Member3D.__plt.plot(x, P)
-        Member3D.__plt.ylabel('Axial Force')
-        Member3D.__plt.xlabel('Location')
-        Member3D.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel('Axial Force (Fx)')
+        ax.set_xlabel('Location')
         Member3D.__plt.show()
 
-    def axial_array(self, n_points: int, combo_name: str = 'Combo 1', x_array: Optional[NDArray[float64]] = None) -> NDArray[float64]:
+    def axial_array(self, n_points: int, combo_name: str = 'Combo 1', x_array: NDArray[float64] | None = None) -> NDArray[float64]:
         """
         Returns the array of the axial force in the member for the given direction
 
@@ -2102,7 +2330,6 @@ class Member3D():
 
         return self._extract_vector_results(self.SegmentsZ, x_array, 'axial')
 
-
     def deflection(self, Direction: Literal['dx', 'dy', 'dz'], x: float, combo_name: str = 'Combo 1') -> float:
         """
         Returns the deflection at a point along the member's length.
@@ -2128,8 +2355,10 @@ class Member3D():
                 self._segment_member(combo_name)
                 self._solved_combo = self.model.load_combos[combo_name]
 
-            if self.model.solution == 'P-Delta' or self.model.solution == 'Pushover':
+            if self.model.solution == 'P-Delta':
                 P_delta = True
+            elif self.model.solution == 'Pushover':
+                P_delta = getattr(self.model, '_pushover_P_Delta', False)
             else:
                 P_delta = False
 
@@ -2167,18 +2396,34 @@ class Member3D():
 
                     if round(x, 10) >= round(segment.x1, 10) and round(x, 10) < round(segment.x2, 10):
 
-                        return segment.deflection(x - segment.x1)
+                        return segment.deflection(x - segment.x1, P_delta)
 
                 if isclose(x, self.L()):
 
                     lastIndex = len(self.SegmentsY) - 1
-                    return self.SegmentsY[lastIndex].deflection(x - self.SegmentsY[lastIndex].x1)
+                    return self.SegmentsY[lastIndex].deflection(x - self.SegmentsY[lastIndex].x1, P_delta)
 
         else:
 
-            return 0
+            # An inactive member carries no internal forces, so it stays straight
+            # between its end nodes rather than bending. It still rides along with
+            # those nodes though, so its deflection is the linear interpolation of
+            # the local end-node displacements rather than zero (see issue #317).
+            d = self.d(combo_name)
+            L = self.L()
 
-    def max_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+            if Direction == 'dx':
+                di, dj = d[0, 0], d[6, 0]
+            elif Direction == 'dy':
+                di, dj = d[1, 0], d[7, 0]
+            elif Direction == 'dz':
+                di, dj = d[2, 0], d[8, 0]
+            else:
+                raise ValueError(f"Direction must be 'dx', 'dy' or 'dz'. {Direction} was given.")
+
+            return di + (dj - di) * x / L
+
+    def max_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum deflection in the member across the specified
         load combination(s).
@@ -2199,10 +2444,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The maximum deflection in the member for the specified
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum deflection.
+            If a list of tags is provided, returns a tuple of the maximum
+            deflection and the name of the governing load combination.
         """
         # Normalize input: single name or list of tags
         if isinstance(combo_tags, str):
@@ -2210,17 +2455,15 @@ class Member3D():
         else:
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         # Track global maximum deflection across all combos
         dmax_global = None
+        governing_combo = None
 
         # Loop through each candidate combo
         for combo_name in combo_names:
-            # Skip if member inactive for this combo
-            if not self.active.get(combo_name, False):
-                continue
 
             # Re-segment the member if necessary
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -2239,12 +2482,16 @@ class Member3D():
             # Update global maximum
             if dmax_global is None or dmax > dmax_global:
                 dmax_global = dmax
+                governing_combo = combo_name
 
-        # Return global maximum or 0 if nothing found
-        return dmax_global if dmax_global is not None else 0
+        # Return result
+        if dmax_global is None:
+            dmax_global = 0
+        if isinstance(combo_tags, list):
+            return (dmax_global, governing_combo)
+        return dmax_global
 
-
-    def min_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_tags: Union[str, List[str]] = 'Combo 1') -> float:
+    def min_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum deflection in the member across the specified
         load combination(s).
@@ -2265,10 +2512,10 @@ class Member3D():
 
         Returns
         -------
-        float
-            The minimum deflection in the member for the specified
-            combination(s). Returns 0 if the member is inactive for all
-            specified combinations.
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum deflection.
+            If a list of tags is provided, returns a tuple of the minimum
+            deflection and the name of the governing load combination.
         """
         # Normalize input: single name or list of tags
         if isinstance(combo_tags, str):
@@ -2276,17 +2523,15 @@ class Member3D():
         else:
             combo_names = [
                 name for name, combo in self.model.load_combos.items()
-                if any(tag in combo.combo_tags for tag in combo_tags)
+                if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)
             ]
 
         # Track global minimum deflection across all combos
         dmin_global = None
+        governing_combo = None
 
         # Loop through each candidate combo
         for combo_name in combo_names:
-            # Skip if member inactive for this combo
-            if not self.active.get(combo_name, False):
-                continue
 
             # Re-segment the member if necessary
             if self._solved_combo is None or combo_name != self._solved_combo.name:
@@ -2305,50 +2550,77 @@ class Member3D():
             # Update global minimum
             if dmin_global is None or dmin < dmin_global:
                 dmin_global = dmin
+                governing_combo = combo_name
 
-        # Return global minimum or 0 if nothing found
-        return dmin_global if dmin_global is not None else 0
+        # Return result
+        if dmin_global is None:
+            dmin_global = 0
+        if isinstance(combo_tags, list):
+            return (dmin_global, governing_combo)
+        return dmin_global
 
-    def plot_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                        figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the deflection diagram for the member
+        Plots the deflection diagram for the member.
 
         Parameters
         ----------
         Direction : string
-            The direction in which to find the deflection. Must be one of the following:
+            The direction in which to plot the deflection. Must be one of the following:
                 'dx' = Deflection in the local x-axis.
                 'dy' = Deflection in the local y-axis.
                 'dz' = Deflection in the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
-
-        # Segment the member if necessary
-        if self._solved_combo is None or combo_name != self._solved_combo.name:
-            self._segment_member(combo_name)
-            self._solved_combo = self.model.load_combos[combo_name]
 
         # Import 'pyplot' if not already done
         if Member3D.__plt is None:
             from matplotlib import pyplot as plt
             Member3D.__plt = plt
 
-        fig, ax = Member3D.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = Member3D.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        x, d = self.deflection_array(Direction, n_points, combo_name)
+        if len(combo_names) == 1:
+            # Segment the member if necessary
+            if self._solved_combo is None or combo_names[0] != self._solved_combo.name:
+                self._segment_member(combo_names[0])
+                self._solved_combo = self.model.load_combos[combo_names[0]]
+            x, d = self.deflection_array(Direction, n_points, combo_names[0])
+            ax.plot(x, d)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, d = self.deflection_array(Direction, n_points, name)
+                env_max = d if env_max is None else maximum(env_max, d)
+                env_min = d if env_min is None else minimum(env_min, d)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        Member3D.__plt.plot(x, d)
-        Member3D.__plt.ylabel('Deflection')
-        Member3D.__plt.xlabel('Location')
-        Member3D.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel(f'Deflection ({Direction})')
+        ax.set_xlabel('Location')
         Member3D.__plt.show()
 
-    def deflection_array(self, Direction: Literal['dx', 'dy', 'dz'], n_points: int, combo_name: str = 'Combo 1', x_array: Optional[NDArray[float64]] = None) -> NDArray[float64]:
+    def deflection_array(self, Direction: Literal['dx', 'dy', 'dz'], n_points: int, combo_name: str = 'Combo 1', x_array: NDArray[float64] | None = None) -> NDArray[float64]:
         """
         Returns the array of the deflection in the member for the given direction
 
@@ -2373,9 +2645,12 @@ class Member3D():
             self._solved_combo = self.model.load_combos[combo_name]
 
         # Determine if a P-Delta analysis has been run
-        if self.model.solution == 'P-Delta' or self.model.solution == 'Pushover':
+        if self.model.solution == 'P-Delta':
             # Include P-little-delta effects in the moment results
             P_delta = True
+        elif self.model.solution == 'Pushover':
+            # Only include P-little-delta effects when the pushover step opted into P-Delta
+            P_delta = getattr(self.model, '_pushover_P_Delta', False)
         else:
             # Do not include P-little delta effects in the moment results
             P_delta = False
@@ -2387,6 +2662,26 @@ class Member3D():
         else:
             if any(x_array<0) or any(x_array>L):
                 raise ValueError(f"All x values must be in the range 0 to {L}")
+
+        # An inactive member (e.g. a slack tension-only member) carries no
+        # internal forces, so it stays straight between its end nodes instead of
+        # bending. Report the linear interpolation of its end-node displacements,
+        # which it rides along with, rather than a segment-based bending shape
+        # (see issue #317). This mirrors Member3D.deflection().
+        if not self.active[combo_name]:
+
+            d = self.d(combo_name)
+
+            if Direction == 'dx':
+                di, dj = d[0, 0], d[6, 0]
+            elif Direction == 'dy':
+                di, dj = d[1, 0], d[7, 0]
+            elif Direction == 'dz':
+                di, dj = d[2, 0], d[8, 0]
+            else:
+                raise ValueError(f"Direction must be 'dx', 'dy' or 'dz'. {Direction} was given.")
+
+            return array([x_array, di + (dj - di) * x_array / L])
 
         if P_delta:
             # P-delta analysis is not vectorised yet, do it element-wise
@@ -2439,6 +2734,14 @@ class Member3D():
             dzj = d[8,0]
             L = self.L()
 
+            # Determine if P-Delta effects should be included in segment deflection evaluations.
+            if self.model.solution == 'P-Delta':
+                P_delta = True
+            elif self.model.solution == 'Pushover':
+                P_delta = getattr(self.model, '_pushover_P_Delta', False)
+            else:
+                P_delta = False
+
             # Check which axis is of interest
             if Direction == 'dy':
 
@@ -2447,12 +2750,12 @@ class Member3D():
 
                     if round(x,10) >= round(segment.x1,10) and round(x,10) < round(segment.x2,10):
 
-                        return (segment.deflection(x - segment.x1)) - (dyi + (dyj-dyi)/L*x)
+                        return (segment.deflection(x - segment.x1, P_delta)) - (dyi + (dyj-dyi)/L*x)
 
                 if isclose(x, self.L()):
 
                     lastIndex = len(self.SegmentsZ) - 1
-                    return (self.SegmentsZ[lastIndex].deflection(x - self.SegmentsZ[lastIndex].x1))-dyj
+                    return (self.SegmentsZ[lastIndex].deflection(x - self.SegmentsZ[lastIndex].x1, P_delta))-dyj
 
             elif Direction == 'dz':
 
@@ -2460,18 +2763,19 @@ class Member3D():
 
                     if round(x,10) >= round(segment.x1,10) and round(x,10) < round(segment.x2,10):
 
-                        return (segment.deflection(x - segment.x1)) - (dzi + (dzj-dzi)/L*x)
+                        return (segment.deflection(x - segment.x1, P_delta)) - (dzi + (dzj-dzi)/L*x)
 
                 if isclose(x, self.L()):
 
                     lastIndex = len(self.SegmentsY) - 1
-                    return (self.SegmentsY[lastIndex].deflection(x - self.SegmentsY[lastIndex].x1)) - dzj
+                    return (self.SegmentsY[lastIndex].deflection(x - self.SegmentsY[lastIndex].x1, P_delta)) - dzj
 
         else:
 
             return 0
 
-    def plot_rel_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_rel_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str = 'Combo 1', n_points: int = 20,
+                            figsize: tuple[float, float] = (7, 3)) -> None:
         """
         Plots the deflection diagram for the member
 
@@ -2484,6 +2788,10 @@ class Member3D():
                 'dz' = Deflection in the local z-axis.
         combo_name : string
             The name of the load combination to get the results for (not the combination itself).
+        n_points: int
+            The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
 
         # Segment the member if necessary
@@ -2496,19 +2804,19 @@ class Member3D():
             from matplotlib import pyplot as plt
             Member3D.__plt = plt
 
-        fig, ax = Member3D.__plt.subplots()
+        fig, ax = Member3D.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
         x, d_relative = self.rel_deflection_array(Direction, n_points, combo_name)
 
         Member3D.__plt.plot(x, d_relative)
-        Member3D.__plt.ylabel('Relative Deflection')
+        Member3D.__plt.ylabel(f'Relative Deflection ({Direction})')
         Member3D.__plt.xlabel('Location')
         Member3D.__plt.title('Member ' + self.name + '\n' + combo_name)
         Member3D.__plt.show()
 
-    def rel_deflection_array(self, Direction: Literal['dx', 'dy', 'dz'], n_points: int, combo_name: str = 'Combo 1', x_array: Optional[NDArray[float64]] = None) -> NDArray[float64]:
+    def rel_deflection_array(self, Direction: Literal['dx', 'dy', 'dz'], n_points: int, combo_name: str = 'Combo 1', x_array: NDArray[float64] | None = None) -> NDArray[float64]:
         """
         Returns the array of the relative deflection in the member for the given direction
 
@@ -2538,6 +2846,14 @@ class Member3D():
         dzi = d[2, 0]
         dzj = d[8, 0]
 
+        # Determine if P-Delta effects should be included in segment deflection evaluations.
+        if self.model.solution == 'P-Delta':
+            P_delta = True
+        elif self.model.solution == 'Pushover':
+            P_delta = getattr(self.model, '_pushover_P_Delta', False)
+        else:
+            P_delta = False
+
         L = self.L()
         if x_array is None:
             x_array = linspace(0, L, n_points)
@@ -2545,13 +2861,17 @@ class Member3D():
             if any(x_array < 0) or any(x_array > L):
                 raise ValueError(f"All x values must be in the range 0 to {L}")
 
+        # An inactive member stays straight between its end nodes, so it has no deflection relative to its chord
+        if not self.active[combo_name]:
+            return vstack((x_array, zeros(x_array.shape)))
+
         # Check which axis is of interest
         if Direction == 'dy':
-            deflections = self._extract_vector_results(self.SegmentsZ, x_array, 'deflection')[1]
+            deflections = self._extract_vector_results(self.SegmentsZ, x_array, 'deflection', P_delta)[1]
             return vstack((x_array, deflections - (dyi + (dyj-dyi)/L*x_array)))
 
         elif Direction == 'dz':
-            deflections = self._extract_vector_results(self.SegmentsY, x_array, 'deflection')[1]
+            deflections = self._extract_vector_results(self.SegmentsY, x_array, 'deflection', P_delta)[1]
             return vstack((x_array, deflections - (dzi + (dzj-dzi)/L*x_array)))
 
     def _segment_member(self, combo_name='Combo 1'):
@@ -2573,7 +2893,9 @@ class Member3D():
         combo = self.model.load_combos[combo_name]
 
         # Create a list of discontinuity locations
-        disconts = [0, L]  # Member ends
+        # NOTE: These are floating-point values. Near-duplicates can produce extremely short segments
+        # (e.g., ~1e-14) which can blow up deflection/moment formulas that divide by segment length.
+        disconts = [0.0, float(L)]  # Member ends
 
         for load in self.PtLoads:
             disconts.append(load[2])  # Point load locations
@@ -2582,8 +2904,27 @@ class Member3D():
             disconts.append(load[3])  # Distributed load start locations
             disconts.append(load[4])  # Distributed load end locations
 
-        # Sort the list and eliminate duplicate values
+        # Sort the list and eliminate duplicate/near-duplicate values using rounding.
+        # Many other locations in the codebase use `round(x, 10)` when comparing load positions;
+        # applying the same rule here prevents creating nearly-zero-length segments.
+        disconts = [float(round(x, 10)) for x in disconts]
         disconts = sorted(set(disconts))
+
+        # Clamp to [0, L] and ensure both ends exist exactly
+        disconts = [x for x in disconts if 0.0 <= x <= float(L)]
+        if not disconts or disconts[0] != 0.0:
+            disconts.insert(0, 0.0)
+        if disconts[-1] != float(L):
+            disconts.append(float(L))
+
+        # Ensure strict increase (remove any duplicates that may remain after clamping)
+        disconts_strict = [disconts[0]]
+        for x in disconts[1:]:
+            if x > disconts_strict[-1]:
+                disconts_strict.append(x)
+        # Always anchor the last point to the exact member length
+        disconts_strict[-1] = float(L)
+        disconts = disconts_strict
 
         # Clear out old data from any previous analyses
         SegmentsZ.clear()
@@ -2618,8 +2959,15 @@ class Member3D():
 
         # Get the element local end forces, local fixed end reactions, and local displacements
         f = self.f(combo_name)           # Member local end force vector
-        fer = self._fer_unc(combo_name)  # Member local fixed end reaction vector
+        fer = self._fer_unc(combo_name)  # Member local fixed end reaction vector (uncondensed)
         d = self.d(combo_name)           # Member local displacement vector
+
+        # Pushover combos should include the effects of both the primary and pushover combos in the
+        # fixed end reactions.
+        if self.model.solution == 'Pushover':
+            push_combo = self.model._pushover_state[combo_name]['push_combo']
+            push_step = self.model._pushover_state[combo_name]['push_steps']
+            fer = fer + self._fer_unc(push_combo)*push_step
 
         # Get the local deflections and calculate the slope at the start of the member
         # Note 1: The slope may not be available directly from the local displacement vector if member end releases have been used, so slope-deflection has been applied to solve for it.
@@ -2645,6 +2993,13 @@ class Member3D():
         SegmentsZ[0].delta_x1 = d[0, 0]
         SegmentsY[0].delta_x1 = d[0, 0]
         SegmentsX[0].delta_x1 = d[0, 0]
+        # Check to see if P-Delta effects should be included
+        if self.model.solution == 'P-Delta':
+            P_delta = True
+        elif self.model.solution == 'Pushover':
+            P_delta = getattr(self.model, '_pushover_P_Delta', False)
+        else:
+            P_delta = False
 
         # Add loads to each segment
         for i in range(len(SegmentsZ)):
@@ -2664,12 +3019,12 @@ class Member3D():
 
             # Initialize the slope and displacement at the start of the segment
             if i > 0:  # The first segment has already been initialized
-                SegmentsZ[i].theta1 = SegmentsZ[i-1].slope(SegmentsZ[i-1].Length())
-                SegmentsZ[i].delta1 = SegmentsZ[i-1].deflection(SegmentsZ[i-1].Length())
-                SegmentsZ[i].delta_x1 = SegmentsZ[i-1].axial_deflection(SegmentsZ[i-1].Length())
-                SegmentsY[i].theta1 = SegmentsY[i-1].slope(SegmentsY[i-1].Length())
-                SegmentsY[i].delta1 = SegmentsY[i-1].deflection(SegmentsY[i-1].Length())
-                SegmentsY[i].delta_x1 = SegmentsY[i-1].axial_deflection(SegmentsY[i-1].Length())
+                SegmentsZ[i].theta1 = SegmentsZ[i-1].slope(SegmentsZ[i-1].length(), P_delta)
+                SegmentsZ[i].delta1 = SegmentsZ[i-1].deflection(SegmentsZ[i-1].length(), P_delta)
+                SegmentsZ[i].delta_x1 = SegmentsZ[i-1].axial_deflection(SegmentsZ[i-1].length())
+                SegmentsY[i].theta1 = SegmentsY[i-1].slope(SegmentsY[i-1].length(), P_delta)
+                SegmentsY[i].delta1 = SegmentsY[i-1].deflection(SegmentsY[i-1].length(), P_delta)
+                SegmentsY[i].delta_x1 = SegmentsY[i-1].axial_deflection(SegmentsY[i-1].length())
 
             # Add the effects of the beam end forces to the segment
             SegmentsZ[i].P1 = f[0, 0]
@@ -2680,8 +3035,13 @@ class Member3D():
             SegmentsY[i].M1 = f[4, 0] + f[2, 0]*x
             SegmentsX[i].T1 = f[3, 0]
 
-            # Step through each load case in the specified load combination
-            for case, factor in combo.factors.items():
+            if self.model.solution == 'Pushover':
+                push_combo = self.model._pushover_state[combo_name]['push_combo']
+                push_step = self.model._pushover_state[combo_name]['push_steps']
+
+            # Define a helper function to sum up the effects of a load case on the segment, using
+            # its given factor.
+            def sum_load_effects(case, factor):
 
                 # Add effects of point loads occuring prior to this segment
                 for ptLoad in self.PtLoads:
@@ -2839,7 +3199,16 @@ class Member3D():
                                 SegmentsY[i].V1 += (f1[2] + f2[2])/2*(x2 - x1)
                                 SegmentsY[i].M1 += (x1 - x2)*(2*f1[2]*x1 - 3*f1[2]*x + f1[2]*x2 + f2[2]*x1 - 3*f2[2]*x + 2*f2[2]*x2)/6
 
-    def _extract_vector_results(self, segments: List, x_array: NDArray[float64], result_name: Literal['moment', 'shear', 'axial', 'torque', 'deflection', 'axial_deflection'], P_delta: bool = False) -> NDArray[float64]:
+            # Step through each load case in the specified load combination
+            for case, factor in combo.factors.items():
+                sum_load_effects(case, factor)
+
+            # Do the same for the pushover combo if this is a pushover analysis
+            if self.model.solution == 'Pushover':
+                for case, factor in self.model.load_combos[push_combo].factors.items():
+                    sum_load_effects(case, factor*push_step)
+
+    def _extract_vector_results(self, segments: list, x_array: NDArray[float64], result_name: Literal['moment', 'shear', 'axial', 'torque', 'deflection', 'axial_deflection'], P_delta: bool = False) -> NDArray[float64]:
         """
         Extracts result values at specified locations along a structural member using efficient,
         vectorized evaluation of piecewise segment functions.
@@ -2853,7 +3222,7 @@ class Member3D():
         ----------
         segments : List
             List of segment objects. Each segment represents a portion of a structural member
-            and must have properties `x1`, `x2`, and appropriate result methods (e.g. `moment()`, `Shear()`, etc.).
+            and must have properties `x1`, `x2`, and appropriate result methods (e.g. `moment()`, `shear()`, etc.).
 
         x_array : NDArray[float64]
             1D NumPy array of x-coordinates (global positions along the member) at which to evaluate results.
@@ -2886,9 +3255,9 @@ class Member3D():
         # Dispatch table maps the result name to the correct evaluation function
         method_map = {
             "moment": lambda s, x: s.moment(x, P_delta),
-            "shear": lambda s, x: s.Shear(x),
+            "shear": lambda s, x: s.shear(x),
             "axial": lambda s, x: s.axial(x),
-            "torque": lambda s, x: s.Torsion(x),
+            "torque": lambda s, x: s.torsion(x),
             "deflection": lambda s, x: s.deflection(x, P_delta),
             "axial_deflection": lambda s, x: s.axial_deflection(x),
         }
@@ -2897,6 +3266,10 @@ class Member3D():
         compute_result = method_map.get(result_name)
         if compute_result is None:
             raise ValueError(f"Unsupported result_name: {result_name}")
+
+        # A submember may contain no sample points when the physical member is sampled sparsely.
+        if x_array.size == 0:
+            return zeros((2, 0))
 
         idx = 0  # Tracks current position in x_array
         n = x_array.size
@@ -2936,5 +3309,465 @@ class Member3D():
         all_y = concatenate(segment_results)
 
         return vstack((all_x, all_y))
+
+    def _check_geometry(self) -> None:
+        """Apex: drops every cache if the member's nodes or rotation changed since they were built.
+
+        Pushover analysis and node merging move nodes in place, so geometry caches validate
+        themselves instead of relying on every caller to clear them.
+        """
+        i, j = self.i_node, self.j_node
+        geom = (i.X, i.Y, i.Z, j.X, j.Y, j.Z, self.rotation)
+        if geom != self._cached_geom:
+            self._clear_caches()
+            self._cached_geom = geom
+
+    def _clear_caches(self) -> None:
+        """Clears all cached values. Call this if member geometry or properties change."""
+        self._cached_T = None
+        self._cached_T_inv = None
+        self._cached_k = None
+        self._cached_k12_k22inv = None
+        self._cached_L = None
+        self._cached_d = {}
+        self._cached_f = {}
+        self._cached_fer = {}
+        self._solved_combo = None
+
+    def _clear_results_cache(self) -> None:
+        """Clears cached results (displacements/forces) but keeps geometry caches."""
+        self._cached_d = {}
+        self._cached_f = {}
+        self._cached_fer = {}
+        self._solved_combo = None
+        self._fast_path_cache = {}
+
+    def _can_use_fast_path(self) -> bool:
+        """Check if this member can use the fast path (no intermediate loads)."""
+        # Fast path only works for members with distributed loads along the full length
+        # and no point loads (or point loads only at ends)
+        from math import isclose
+        L = self.L()
+        # Use tolerance relative to member length to handle floating-point rounding
+        # (e.g., 95.999999 from unit conversions)
+        tol = L * 1e-9 if L > 0 else 1e-9
+
+        for pt_load in self.PtLoads:
+            x = pt_load[2]
+            if not (isclose(x, 0, abs_tol=tol) or isclose(x, L, abs_tol=tol)):
+                return False
+        for dist_load in self.DistLoads:
+            x1, x2 = dist_load[3], dist_load[4]
+            # Allow full-length or no loads
+            if not (isclose(x1, 0, abs_tol=tol) and isclose(x2, L, abs_tol=tol)):
+                return False
+        return True
+
+    def _fast_forces_all_combos(self, combo_names: list[str], n_points: int = 20, x_array=None) -> dict[str, NDArray[float64]]:
+        """
+        Ultra-fast force extraction for simple members (no intermediate loads).
+        Computes all forces for all combos in a single vectorized pass.
+
+        This method is 10-20x faster than the segment-based approach for simple members.
+
+        Parameters
+        ----------
+        combo_names : List[str]
+            List of load combination names
+        n_points : int
+            Number of points per array (default 20). Ignored if x_array is provided.
+        x_array : array = None
+            A custom array of x values that may be provided by the user, otherwise an array
+            is generated. Values must be provided in local member coordinates (between 0 and L)
+            and be in ascending order.
+        """
+        L = self.L()
+        if x_array is None:
+            x = linspace(0, L, n_points)
+        else:
+            if any(x_array < 0) or any(x_array > L):
+                raise ValueError(f"All x values must be in the range 0 to {L}")
+            x = x_array
+        n_combos = len(combo_names)
+
+        # Pre-compute powers of x once
+        x2 = x * x
+        x3 = x2 * x
+        inv_2L = 1.0 / (2.0 * L)
+        inv_6L = 1.0 / (6.0 * L)
+
+        # Get all local end forces at once using batched computation
+        # f_all shape: (12, n_combos)
+        f_all = self._get_local_forces_batch(combo_names)
+
+        # Extract end forces for all combos at once: shape (n_combos,)
+        P1_all = f_all[0, :]  # Axial at i-end
+        V1_all = f_all[1, :]  # Shear Fy at i-end
+        M1_all = f_all[5, :]  # Moment Mz at i-end
+        T1_all = f_all[3, :]  # Torque at i-end
+
+        # Check if we have distributed loads that require factoring
+        dist_loads = self.DistLoads
+        has_dist_loads = len(dist_loads) > 0
+
+        if has_dist_loads:
+            # Pre-compute load contributions per load case for distributed loads
+            load_case_w1 = {}
+            load_case_w2 = {}
+            load_case_p1 = {}
+            load_case_p2 = {}
+
+            # Check for global loads once
+            T_rot = None
+            for dist_load in dist_loads:
+                if dist_load[0] in ('FX', 'FY', 'FZ'):
+                    T_rot = self.T()[:3, :3]
+                    break
+
+            for dist_load in dist_loads:
+                case = dist_load[5]
+                direction = dist_load[0]
+                w1_raw = dist_load[1]
+                w2_raw = dist_load[2]
+
+                if direction == 'Fy':
+                    load_case_w1[case] = load_case_w1.get(case, 0.0) + w1_raw
+                    load_case_w2[case] = load_case_w2.get(case, 0.0) + w2_raw
+                elif direction == 'Fx':
+                    load_case_p1[case] = load_case_p1.get(case, 0.0) + w1_raw
+                    load_case_p2[case] = load_case_p2.get(case, 0.0) + w2_raw
+                elif direction in ('FX', 'FY', 'FZ'):
+                    FX = 1 if direction == 'FX' else 0
+                    FY = 1 if direction == 'FY' else 0
+                    FZ = 1 if direction == 'FZ' else 0
+                    f1_local = T_rot @ array([FX * w1_raw, FY * w1_raw, FZ * w1_raw])
+                    f2_local = T_rot @ array([FX * w2_raw, FY * w2_raw, FZ * w2_raw])
+                    load_case_p1[case] = load_case_p1.get(case, 0.0) + f1_local[0]
+                    load_case_p2[case] = load_case_p2.get(case, 0.0) + f2_local[0]
+                    load_case_w1[case] = load_case_w1.get(case, 0.0) + f1_local[1]
+                    load_case_w2[case] = load_case_w2.get(case, 0.0) + f2_local[1]
+
+            # Pre-compute load totals for all combos
+            w1_totals = zeros(n_combos)
+            w2_totals = zeros(n_combos)
+            p1_totals = zeros(n_combos)
+            p2_totals = zeros(n_combos)
+
+            load_combos = self.model.load_combos
+            for i in range(n_combos):
+                combo = load_combos[combo_names[i]]
+                for case, factor in combo.factors.items():
+                    if case in load_case_w1:
+                        w1_totals[i] += factor * load_case_w1[case]
+                        w2_totals[i] += factor * load_case_w2[case]
+                    if case in load_case_p1:
+                        p1_totals[i] += factor * load_case_p1[case]
+                        p2_totals[i] += factor * load_case_p2[case]
+
+            # Compute delta values
+            dw = w2_totals - w1_totals
+            dp = p2_totals - p1_totals
+
+            # Vectorized force computation with distributed loads
+            shear_y = V1_all[:, None] + w1_totals[:, None] * x + dw[:, None] * x2 * inv_2L
+            moment_z = M1_all[:, None] - V1_all[:, None] * x - w1_totals[:, None] * x2 * 0.5 - dw[:, None] * x3 * inv_6L
+            axial_arr = P1_all[:, None] + p1_totals[:, None] * x + dp[:, None] * inv_2L * x2
+        else:
+            # No distributed loads - simpler computation
+            # Shear is constant (V1)
+            n_pts = len(x)
+            shear_y = empty((n_combos, n_pts))
+            shear_y[:] = V1_all[:, None]
+
+            # Moment varies linearly: M(x) = M1 - V1*x
+            moment_z = M1_all[:, None] - V1_all[:, None] * x
+
+            # Axial is constant (P1)
+            axial_arr = empty((n_combos, n_pts))
+            axial_arr[:] = P1_all[:, None]
+
+        # Torque: constant along member
+        n_pts = len(x)
+        torque_arr = empty((n_combos, n_pts))
+        torque_arr[:] = T1_all[:, None]
+
+        # Handle inactive members by zeroing their results
+        active = self.active
+        for i in range(n_combos):
+            if not active.get(combo_names[i], True):
+                shear_y[i, :] = 0.0
+                moment_z[i, :] = 0.0
+                axial_arr[i, :] = 0.0
+                torque_arr[i, :] = 0.0
+
+        return {
+            'x': x,
+            'shear_y': shear_y,
+            'moment_z': moment_z,
+            'axial': axial_arr,
+            'torque': torque_arr
+        }
+
+    def _get_local_forces_batch(self, combo_names: list[str]) -> NDArray[float64]:
+        """
+        Compute local end forces for all combos efficiently.
+
+        Returns array of shape (12, n_combos) containing local forces for each combo.
+        This is faster than calling f() for each combo individually because it
+        caches and reuses k, T, and fer values.
+
+        Note: Uses column-by-column multiplication for numerical stability with
+        large displacement values.
+        """
+        n_combos = len(combo_names)
+
+        # Cache matrices once
+        T = self.T()
+        k = self.ke()
+
+        # Pre-allocate displacement and output arrays
+        D = empty((12, 1))
+        f_all = empty((12, n_combos))
+
+        # Cache node references to avoid repeated attribute lookups
+        i_node = self.i_node
+        j_node = self.j_node
+        active = self.active
+        fer_cache = self._cached_fer
+
+        # Pre-compute fer for all combos if not already cached
+        # This avoids repeated fer() calls in the loop
+        for combo_name in combo_names:
+            if combo_name not in fer_cache:
+                self.fer(combo_name)
+
+        # Get displacement dict references once (outside loop)
+        i_DX = i_node.DX
+        i_DY = i_node.DY
+        i_DZ = i_node.DZ
+        i_RX = i_node.RX
+        i_RY = i_node.RY
+        i_RZ = i_node.RZ
+        j_DX = j_node.DX
+        j_DY = j_node.DY
+        j_DZ = j_node.DZ
+        j_RX = j_node.RX
+        j_RY = j_node.RY
+        j_RZ = j_node.RZ
+
+        # Compute forces for each combo
+        # Note: Column-by-column is more numerically stable than batch matmul
+        # when displacement values are very large (>1e10)
+        for j in range(n_combos):
+            combo_name = combo_names[j]
+            is_active = active.get(combo_name, True)
+
+            # Build global displacement vector with direct dict access
+            D[0, 0] = i_DX[combo_name] if is_active else 0.0
+            D[1, 0] = i_DY[combo_name]
+            D[2, 0] = i_DZ[combo_name]
+            D[3, 0] = i_RX[combo_name]
+            D[4, 0] = i_RY[combo_name]
+            D[5, 0] = i_RZ[combo_name]
+            D[6, 0] = j_DX[combo_name] if is_active else 0.0
+            D[7, 0] = j_DY[combo_name]
+            D[8, 0] = j_DZ[combo_name]
+            D[9, 0] = j_RX[combo_name]
+            D[10, 0] = j_RY[combo_name]
+            D[11, 0] = j_RZ[combo_name]
+
+            # Transform and compute forces using cached fer
+            d = T @ D
+            f_all[:, j] = (k @ d + fer_cache[combo_name]).flatten()
+
+        return f_all
+
+    def get_all_forces_array(self, combo_names: list[str], n_points: int = 20, x_array=None) -> dict[str, NDArray[float64]]:
+        """
+        Extracts all forces, moments, and deflections for multiple combos
+        and returns them as stacked arrays for vectorized processing.
+
+        Parameters
+        ----------
+        combo_names : List[str]
+            List of load combination names
+        n_points : int
+            Number of points per array (default 20). Ignored if x_array is provided.
+        x_array : array = None
+            A custom array of x values that may be provided by the user, otherwise an array
+            is generated. Values must be provided in local member coordinates (between 0 and L)
+            and be in ascending order.
+
+        Returns
+        -------
+        Dict[str, NDArray[float64]]
+            Dictionary with keys 'x', 'Fx', 'Fy', 'Fz', 'Mx', 'My', 'Mz', 'dx', 'dy', 'dz'
+            - 'x': x-coordinates along the member, shape (n_points,)
+            - 'Fx': axial force, shape (n_combos, n_points)
+            - 'Fy': shear force in local y-axis, shape (n_combos, n_points)
+            - 'Fz': shear force in local z-axis, shape (n_combos, n_points)
+            - 'Mx': torsional moment (torque), shape (n_combos, n_points)
+            - 'My': bending moment about local y-axis, shape (n_combos, n_points)
+            - 'Mz': bending moment about local z-axis, shape (n_combos, n_points)
+            - 'dx': axial deflection, shape (n_combos, n_points)
+            - 'dy': deflection in local y-axis, shape (n_combos, n_points)
+            - 'dz': deflection in local z-axis, shape (n_combos, n_points)
+        """
+        # Fall back to segment-based approach for complex members
+        L = self.L()
+        if x_array is None:
+            x_array = linspace(0, L, n_points)
+        else:
+            if any(x_array < 0) or any(x_array > L):
+                raise ValueError(f"All x values must be in the range 0 to {L}")
+        n_pts = len(x_array)
+        n_combos = len(combo_names)
+
+        # Pre-allocate output arrays for all forces, moments, and deflections
+        Fx = empty((n_combos, n_pts))
+        Fy = empty((n_combos, n_pts))
+        Fz = empty((n_combos, n_pts))
+        Mx = empty((n_combos, n_pts))
+        My = empty((n_combos, n_pts))
+        Mz = empty((n_combos, n_pts))
+        dx = empty((n_combos, n_pts))
+        dy = empty((n_combos, n_pts))
+        dz = empty((n_combos, n_pts))
+
+        P_delta = self.model.solution == 'P-Delta' or self.model.solution == 'Pushover'
+
+        for i, combo_name in enumerate(combo_names):
+            if not self.active.get(combo_name, True):
+                Fx[i, :] = 0.0
+                Fy[i, :] = 0.0
+                Fz[i, :] = 0.0
+                Mx[i, :] = 0.0
+                My[i, :] = 0.0
+                Mz[i, :] = 0.0
+                dx[i, :] = 0.0
+                dy[i, :] = 0.0
+                dz[i, :] = 0.0
+                continue
+
+            # Segment member if needed
+            if self._solved_combo is None or combo_name != self._solved_combo.name:
+                self._segment_member(combo_name)
+                self._solved_combo = self.model.load_combos[combo_name]
+
+            # Extract all forces, moments, and deflections
+            # Forces
+            Fx[i, :] = self._extract_vector_results(self.SegmentsZ, x_array, 'axial')[1]
+            Fy[i, :] = self._extract_vector_results(self.SegmentsZ, x_array, 'shear')[1]
+            Fz[i, :] = self._extract_vector_results(self.SegmentsY, x_array, 'shear')[1]
+
+            # Moments
+            Mx[i, :] = self._extract_vector_results(self.SegmentsX, x_array, 'torque')[1]
+            My[i, :] = self._extract_vector_results(self.SegmentsY, x_array, 'moment', P_delta)[1]
+            Mz[i, :] = self._extract_vector_results(self.SegmentsZ, x_array, 'moment', P_delta)[1]
+
+            # Deflections
+            dx[i, :] = self._extract_vector_results(self.SegmentsZ, x_array, 'axial_deflection')[1]
+            dy[i, :] = self._extract_vector_results(self.SegmentsZ, x_array, 'deflection')[1]
+            dz[i, :] = self._extract_vector_results(self.SegmentsY, x_array, 'deflection')[1]
+
+        return {
+            'x': x_array,
+            'Fx': Fx,
+            'Fy': Fy,
+            'Fz': Fz,
+            'Mx': Mx,
+            'My': My,
+            'Mz': Mz,
+            'dx': dx,
+            'dy': dy,
+            'dz': dz
+        }
+
+    def get_forces_for_combos(self, combo_names: list[str], n_points: int = 20,
+                               include_shear_y: bool = True, include_shear_z: bool = False,
+                               include_moment_y: bool = False, include_moment_z: bool = True,
+                               include_axial: bool = True, include_torque: bool = True) -> dict[str, dict[str, NDArray[float64]]]:
+        """
+        Efficiently extracts force arrays for multiple load combinations at once.
+        This method is optimized to minimize redundant computations.
+
+        Parameters
+        ----------
+        combo_names : List[str]
+            List of load combination names to extract forces for
+        n_points : int
+            Number of points in each array (default 20)
+        include_shear_y : bool
+            Include Fy shear arrays (default True)
+        include_shear_z : bool
+            Include Fz shear arrays (default False)
+        include_moment_y : bool
+            Include My moment arrays (default False)
+        include_moment_z : bool
+            Include Mz moment arrays (default True)
+        include_axial : bool
+            Include axial force arrays (default True)
+        include_torque : bool
+            Include torque arrays (default True)
+
+        Returns
+        -------
+        Dict[str, Dict[str, NDArray[float64]]]
+            Nested dictionary: {combo_name: {'shear_y': array, 'moment_z': array, ...}}
+            Each array is shape (2, n_points) where row 0 is x-locations and row 1 is values.
+        """
+        L = self.L()
+        x_array = linspace(0, L, n_points)
+
+        # Determine if P-Delta analysis
+        P_delta = self.model.solution == 'P-Delta' or self.model.solution == 'Pushover'
+
+        results = {}
+
+        for combo_name in combo_names:
+            # Skip inactive members
+            if not self.active.get(combo_name, True):
+                results[combo_name] = {
+                    'shear_y': vstack((x_array, zeros(n_points))) if include_shear_y else None,
+                    'shear_z': vstack((x_array, zeros(n_points))) if include_shear_z else None,
+                    'moment_y': vstack((x_array, zeros(n_points))) if include_moment_y else None,
+                    'moment_z': vstack((x_array, zeros(n_points))) if include_moment_z else None,
+                    'axial': vstack((x_array, zeros(n_points))) if include_axial else None,
+                    'torque': vstack((x_array, zeros(n_points))) if include_torque else None,
+                }
+                continue
+
+            # Segment member if needed
+            if self._solved_combo is None or combo_name != self._solved_combo.name:
+                self._segment_member(combo_name)
+                self._solved_combo = self.model.load_combos[combo_name]
+
+            combo_results = {}
+
+            # Extract each requested force type
+            if include_shear_y:
+                combo_results['shear_y'] = self._extract_vector_results(self.SegmentsZ, x_array, 'shear')
+            if include_shear_z:
+                combo_results['shear_z'] = self._extract_vector_results(self.SegmentsY, x_array, 'shear')
+            if include_moment_y:
+                combo_results['moment_y'] = self._extract_vector_results(self.SegmentsY, x_array, 'moment', P_delta)
+            if include_moment_z:
+                combo_results['moment_z'] = self._extract_vector_results(self.SegmentsZ, x_array, 'moment', P_delta)
+            if include_axial:
+                combo_results['axial'] = self._extract_vector_results(self.SegmentsZ, x_array, 'axial')
+            if include_torque:
+                combo_results['torque'] = self._extract_vector_results(self.SegmentsX, x_array, 'torque')
+
+            results[combo_name] = combo_results
+
+        return results
+
+    def k(self) -> NDArray[float64]:
+        """Apex: backward-compatible alias for :meth:`ke` (upstream renamed ``k`` to ``ke``)."""
+        return self.ke()
+
+    def K(self) -> NDArray[float64]:
+        """Apex: backward-compatible alias for :meth:`Ke` (upstream renamed ``K`` to ``Ke``)."""
+        return self.Ke()
 
 # %%

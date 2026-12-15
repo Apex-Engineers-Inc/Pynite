@@ -1,11 +1,14 @@
 # %%
 # `__future__` import required to use bar operators for optional type annotations
 from __future__ import annotations  # Allows more recent type hints features
+from math import isclose
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
+import threading
+import warnings
 
 import numpy as np
-from math import floor
-from numpy.linalg import solve
+from numpy import matmul, subtract
 import scipy as sp
 
 from Pynite.Node3D import Node3D
@@ -20,15 +23,30 @@ from Pynite.Mesh import Mesh, RectangleMesh, AnnulusMesh, FrustrumMesh, Cylinder
 from Pynite.ShearWall import ShearWall
 from Pynite.MatFoundation import MatFoundation
 from Pynite import Analysis
+from Pynite.ParallelUtils import is_free_threaded, get_optimal_worker_count, superlu_solve_is_thread_safe
 
 if TYPE_CHECKING:
-    from typing import Dict, List
+    from typing import Any
+    from Pynite.Diagnostics import DiagnosticReport
     from numpy import float64
     from numpy.typing import NDArray
 
 
 # %%
-class FEModel3D():
+def _lu_solve_shared(K11_factored, rhs):
+    """``scipy.linalg.lu_solve`` for an ``lu_factor`` result shared by several threads.
+
+    scipy's ``?getrs`` wrapper is flagged thread-safe but adds 1 to the caller's pivot array in
+    place for the duration of the call (scipy 1.18.1 and earlier). Threads sharing one ``piv``
+    then see pivots shifted by 1 or 2, and LAPACK swaps rows past the end of ``rhs``: a heap
+    corruption (0xc0000374) or a wrong answer. ``lu`` is only read, so only ``piv`` is copied.
+    """
+    from scipy.linalg import lu_solve
+    lu, piv = K11_factored
+    return lu_solve((lu, piv.copy()), rhs)
+
+
+class FEModel3D:
     """A 3D finite element model object. This object has methods and dictionaries to create, store,
        and retrieve results from a finite element model.
     """
@@ -41,28 +59,138 @@ class FEModel3D():
         # the data types they store, and then those types will be removed. This will give us the
         # ability to get type-based hints when using the dictionaries.
 
-        self.nodes: Dict[str, Node3D] = {}             # A dictionary of the model's nodes
-        self.materials: Dict[str, Material] = {}       # A dictionary of the model's materials
-        self.sections: Dict[str, Section] = {}         # A dictonary of the model's cross-sections
-        self.springs: Dict[str, Spring3D] = {}         # A dictionary of the model's springs
-        self.members: Dict[str, PhysMember] = {}       # A dictionary of the model's physical members
-        self.quads: Dict[str, Quad3D] = {}             # A dictionary of the model's quadiralterals
-        self.plates: Dict[str, Plate3D] = {}           # A dictionary of the model's rectangular plates
-        self.meshes: Dict[str, Mesh] = {}              # A dictionary of the model's meshes
-        self.shear_walls: Dict[str, ShearWall] = {}    # A dictionary of the model's shear walls
-        self.mats: Dict[str, MatFoundation] = {}       # A dictionary of the model's mat foundations
-        self.load_combos: Dict[str, LoadCombo] = {}    # A dictionary of the model's load combinations
-        self._D: Dict[str, NDArray[float64]] = {}      # A dictionary of the model's nodal displacements by load combination
+        self.nodes: dict[str, Node3D] = {}             # A dictionary of the model's nodes
+        self.materials: dict[str, Material] = {}       # A dictionary of the model's materials
+        self.sections: dict[str, Section] = {}         # A dictonary of the model's cross-sections
+        self.springs: dict[str, Spring3D] = {}         # A dictionary of the model's springs
+        self.members: dict[str, PhysMember] = {}       # A dictionary of the model's physical members
+        self.quads: dict[str, Quad3D] = {}             # A dictionary of the model's quadiralterals
+        self.plates: dict[str, Plate3D] = {}           # A dictionary of the model's rectangular plates
+        self.meshes: dict[str, Mesh] = {}              # A dictionary of the model's meshes
+        self.shear_walls: dict[str, ShearWall] = {}    # A dictionary of the model's shear walls
+        self.mats: dict[str, MatFoundation] = {}       # A dictionary of the model's mat foundations
+        self.load_combos: dict[str, LoadCombo] = {}    # A dictionary of the model's load combinations
+        self._D: dict[str, NDArray[float64]] = {}      # A dictionary of the model's nodal displacements by load combination
+        self._pushover_traces: dict[str, dict[str, list]] = {}
 
         self.solution: str | None = None  # Indicates the solution type for the latest run of the model
 
+    def __repr__(self) -> str:
+        return f"FEModel3D(solution={self.solution!r})"
+
+    # Decorator marks this helper as not needing class/instance state.
+    @staticmethod
+    # Define helper that flattens node DOFs into a single index vector.
+    def _build_dof_vector(*nodes: Node3D) -> NDArray[np.int64]:
+        """Returns the flattened list of global DOF indices for the supplied nodes.
+
+        Example for a 2-node member:
+
+            [i_node*6 + (0..5), j_node*6 + (0..5)] -> 12 indices total.
+
+        Once this vector is created we can operate on entire element sub-matrices via
+        numpy broadcasting, instead of repeating the ``node.ID*6 + local_dof`` math in
+        Python loops.
+        """
+
+        # Preallocate the DOF array (nodes * 6 DOFs each) as 64-bit ints.
+        dofs = np.empty(len(nodes)*6, dtype=np.int64)
+
+        # Build a template 0..5 array to shift per node.
+        local = np.arange(6, dtype=np.int64)
+
+        # Iterate through each supplied node with its ordinal index.
+        for i, node in enumerate(nodes):
+
+            # Compute the slice start for this node's 6 DOFs.
+            start = i*6
+
+            # Fill the slice with the node's base DOF plus the 0..5 offsets.
+            dofs[start:start+6] = node.ID*6 + local
+            
+        # Hand back the populated DOF vector for downstream use.
+        return dofs
+
+    # Decorator again indicates no self access is needed for sparse conversion helper.
+    @staticmethod
+    # Define helper that converts a dense element block into coo-format row/col/data arrays.
+    def _append_sparse_block(dofs: NDArray[np.int64], block: np.ndarray,
+                              row_parts: list[np.ndarray], col_parts: list[np.ndarray],
+                              data_parts: list[np.ndarray]) -> None:
+        """Converts an element sub-matrix into row/col/data arrays for COO assembly.
+
+        Compared to the former nested loops, this function handles the conversion in
+        three numpy statements:
+        1. ``rows = repeat(dofs, size)``
+        2. ``cols = tile(dofs, size)``
+        3. ``data = block.reshape(-1)``
+
+        Optional zero filtering keeps the sparse storage compact.
+        """
+
+        # Ensure we are working with a float ndarray copy of the element block.
+        block = np.asarray(block, dtype=float)
+
+        # Cache the number of DOFs so we know how many row/column pairs we need; the sparse
+        # COO builder needs every (row, col) pair formed by combining each DOF with
+        # every other DOF because each element term contributes to one of those pairs.
+        size = dofs.size
+
+        # Flatten the element block into a 1-D vector matching the row/column pairing order so
+        # ``flat[k]`` lines up with the kth (row, col) pair produced by the repeat/tile step;
+        # this guarantees each coefficient from the local matrix lands on the
+        # matching global DOF pair when we append into COO format.
+        flat = block.reshape(-1)
+
+        # Skip work entirely if this block contains only zeros; many elements (like nodal mass
+        # shells) hand back zero-filled matrices, and filtering them here avoids appending
+        # useless entries into the sparse accumulator.
+        nonzero_mask = flat != 0.0
+
+        # Return immediately when there is nothing to contribute to the sparse matrix.
+        if not np.any(nonzero_mask):
+            return
+
+        # Build the repeated row indices for the full set of row/column combinations; repeating
+        # each DOF ``size`` times yields the row portion of every (row, col) pair needed for COO insertion.
+        rows = np.repeat(dofs, size)
+        
+        # Build the tiled column indices for that same set of combinations; tiling the DOF vector
+        # produces the matching column portion for those same (row, col) pairs.
+        cols = np.tile(dofs, size)
+
+        # Append the nonzero row vector to the running parts list.
+        row_parts.append(rows[nonzero_mask])
+
+        # Append the nonzero column vector to the running parts list.
+        col_parts.append(cols[nonzero_mask])
+        
+        # Append the nonzero data values to the running parts list.
+        data_parts.append(flat[nonzero_mask])
+
+    # Decorator marks this helper as purely functional for dense updates.
+    @staticmethod
+    # Define helper that adds an element block to the dense global matrix via vectorized indices.
+    def _add_dense_block(global_matrix: np.ndarray, dofs: NDArray[np.int64], block: np.ndarray) -> None:
+        """Adds an element block to the dense global matrix using vectorized indexing.
+
+        ``np.ix_(dofs, dofs)`` builds every row/column combination of those DOFs, letting the
+        12x12 or 24x24 block be summed in a single vectorized add.
+        """
+
+        # Convert the block to a float ndarray so dtype math aligns with the global matrix.
+        block = np.asarray(block, dtype=float)
+
+        # Use numpy advanced indexing to add the entire block in one statement.
+        global_matrix[np.ix_(dofs, dofs)] += block
+
     @property
-    def load_cases(self) -> List[str]:
+    def load_cases(self) -> list[str]:
         """Returns a list of all the load cases in the model (in alphabetical order).
         """
 
         # Create an empty list of load cases
-        cases: List[str] = []
+        cases: list[str] = []
 
         # Step through each node
         for node in self.nodes.values():
@@ -88,6 +216,25 @@ class FEModel3D():
             for load in plate.pressures:
                 # Get the load case for each plate/quad pressure
                 cases.append(load[1])
+
+        # Step through each shear wall helper
+        for shear_wall in self.shear_walls.values():
+            # Step through each shear wall shear load
+            for load in shear_wall._shears:
+                # Get the load case for each shear wall shear
+                cases.append(load[2])
+
+            # Step through each shear wall axial load
+            for load in shear_wall._axials:
+                # Get the load case for each shear wall axial
+                cases.append(load[2])
+
+        # Step through each mat foundation helper
+        for mat in self.mats.values():
+            # Step through each mat point load
+            for load in mat.pt_loads:
+                # Get the load case for each mat point load
+                cases.append(load[3])
 
         # Remove duplicates and return the list (sorted ascending)
         return sorted(list(dict.fromkeys(cases)))
@@ -758,7 +905,7 @@ class FEModel3D():
         # Return the mesh's name
         return name
 
-    def add_shear_wall(self, name: str, mesh_size: float, length: float, height: float, thickness: float, material_name: str, ky_mod: float = 0.35, plane: Literal['XY', 'YZ'] = 'XY', origin: List[float] = [0, 0, 0]):
+    def add_shear_wall(self, name: str, mesh_size: float, length: float, height: float, thickness: float, material_name: str, ky_mod: float = 0.35, plane: Literal['XY', 'YZ'] = 'XY', origin: list[float] = [0, 0, 0]):
         """Adds a meshed shear wall helper to the model.
 
         The shear wall utility generates a regular mesh for a rectangular wall panel and
@@ -803,7 +950,7 @@ class FEModel3D():
         # Flag the model as unsolved
         self.solution = None
 
-    def add_mat_foundation(self, name, mesh_size, length_X, length_Z, thickness, material_name, ks, origin=[0, 0, 0], x_control=[], y_control=[]):
+    def add_mat_foundation(self, name, mesh_size, length_X, length_Z, thickness, material_name, ks, origin=[0, 0, 0], x_control=None, y_control=None):
 
         # Check if a name has been provided
         if name:
@@ -821,12 +968,12 @@ class FEModel3D():
         # Flag the model as unsolved
         self.solution = None
 
-    def merge_duplicate_nodes(self, tolerance: float = 0.001) -> list:
-        """Removes duplicate nodes from the model and returns a list of the removed node names.
+    def merge_duplicate_nodes(self, tolerance:float = 0.001) -> list[tuple[str, str]]:
+        """Removes duplicate nodes from the model and returns a list of tuples showing which nodes were merged.
 
         :param tolerance: The maximum distance between two nodes in order to consider them duplicates. Defaults to 0.001.
         :type tolerance: float, optional
-        :return: A list of the names of the nodes that were removed from the model.
+        :return: A list of tuples where each tuple contains (deleted_node_name, merged_into_node_name).
         """
 
         # Initialize a dictionary marking where each node is used
@@ -855,8 +1002,8 @@ class FEModel3D():
         # Make a list of the names of each node in the model
         node_names = list(self.nodes.keys())
 
-        # Make a list of nodes to be removed from the model
-        remove_list = []
+        # Make a list of merge mappings (deleted_node, merged_into_node)
+        merge_list = []
 
         # Step through each node in the copy of the `Nodes` dictionary
         for i, node_1_name in enumerate(node_names):
@@ -888,14 +1035,14 @@ class FEModel3D():
                 for dof in support_cond:
                     if getattr(self.nodes[node_2_name], dof) == True:
                         setattr(self.nodes[node_1_name], dof, True)
-
+                
                 # Merge any spring supports
                 spring_cond = ('spring_DX', 'spring_DY', 'spring_DZ', 'spring_RX', 'spring_RY', 'spring_RZ')
                 for dof in spring_cond:
                     value = getattr(self.nodes[node_2_name], dof)
                     if value != [None, None, None]:
                         setattr(self.nodes[node_1_name], dof, value)
-
+                
                 # Fix the mesh labels
                 for mesh in self.meshes.values():
 
@@ -914,19 +1061,22 @@ class FEModel3D():
                         if node_2_name == element.j_node.name: element.j_node = self.nodes[node_1_name]
                         if node_2_name == element.m_node.name: element.m_node = self.nodes[node_1_name]
                         if node_2_name == element.n_node.name: element.n_node = self.nodes[node_1_name]
+                    
+                # Preserve all applied loads on the surviving node.
+                self.nodes[node_1_name].NodeLoads.extend(self.nodes[node_2_name].NodeLoads)
 
-                # Add the node to the `remove` list
-                remove_list.append(node_2_name)
+                # Add the node mapping to the merge list (deleted_node, merged_into_node)
+                merge_list.append((node_2_name, node_1_name))
 
         # Remove `node_2` from the model's `Nodes` dictionary
-        for node_name in remove_list:
+        for node_name, _ in merge_list:
             self.nodes.pop(node_name)
 
         # Flag the model as unsolved
         self.solution = None
 
-        # Return the list of removed nodes
-        return remove_list
+        # Return the list of merge mappings (deleted_node, merged_into_node)
+        return merge_list
 
     def delete_node(self, node_name: str):
         """Removes a node from the model. All nodal loads associated with the node and elements attached to the node will also be removed.
@@ -940,6 +1090,8 @@ class FEModel3D():
         self.nodes.pop(node_name)
 
         # Find any elements attached to the node and remove them
+        self.springs = {name: spring for name, spring in self.springs.items()
+                        if spring.i_node.name != node_name and spring.j_node.name != node_name}
         self.members = {name: member for name, member in self.members.items() if member.i_node.name != node_name and member.j_node.name != node_name}
         self.plates = {name: plate for name, plate in self.plates.items() if plate.i_node.name != node_name and plate.j_node.name != node_name and plate.m_node.name != node_name and plate.n_node.name != node_name}
         self.quads = {name: quad for name, quad in self.quads.items() if quad.i_node.name != node_name and quad.j_node.name != node_name and quad.m_node.name != node_name and quad.n_node.name != node_name}
@@ -971,6 +1123,31 @@ class FEModel3D():
         # Remove the member. Member loads are stored within the member, so they
         # will be deleted automatically when the member is deleted.
         self.members.pop(member_name)
+
+        # Flag the model as unsolved
+        self.solution = None
+
+    def delete_mesh(self, mesh_name: str) -> None:
+        """Removes a mesh from the model. The mesh's elements are removed, but nodes that are
+        shared with elements outside the mesh are preserved.
+
+        :param mesh_name: The name of the mesh to be removed.
+        :type mesh_name: str
+        :raises KeyError: Occurs when the specified mesh does not exist in the model.
+        """
+
+        # Check if the mesh exists
+        if mesh_name not in self.meshes:
+            raise KeyError(f"Mesh '{mesh_name}' does not exist in the model.")
+
+        # Get the mesh
+        mesh = self.meshes[mesh_name]
+
+        # Remove the mesh's nodes and elements from the model (preserving shared nodes)
+        mesh._remove_from_model()
+
+        # Remove the mesh from the model's mesh dictionary
+        self.meshes.pop(mesh_name)
 
         # Flag the model as unsolved
         self.solution = None
@@ -1267,6 +1444,11 @@ class FEModel3D():
         else:
             end = x2
 
+        # Validate that the load has a strictly positive length. A zero-length
+        # distributed load divides by zero during member segmentation.
+        if end <= start:
+            raise ValueError(f"x2 must be greater than x1. x1={start}, x2={end} was given.")
+
         # Add the distributed load to the member
         try:
             self.members[member_name].DistLoads.append((direction, w1, w2, start, end, case, self_weight))
@@ -1356,6 +1538,13 @@ class FEModel3D():
         """Deletes all loads from the model along with any results based on the loads.
         """
 
+        # Delete stored helper loads so regeneration cannot restore them.
+        for shear_wall in self.shear_walls.values():
+            shear_wall._shears = []
+            shear_wall._axials = []
+        for mat in self.mats.values():
+            mat.pt_loads = []
+
         # Delete the member loads and the calculated internal forces
         for member in self.members.values():
             member.DistLoads = []
@@ -1394,12 +1583,13 @@ class FEModel3D():
         # Flag the model as unsolved
         self.solution = None
 
-    def K(self, combo_name='Combo 1', log=False, check_stability=True, sparse=True):
-        """Returns the model's global stiffness matrix. The stiffness matrix will be returned in
-           scipy's sparse lil format, which reduces memory usage and can be easily converted to
-           other formats.
+    def Ke(self, combo_name='Combo 1', log=False, check_stability=True, sparse=True):
+        """Returns the model's global elastic stiffness matrix.
 
-        :param combo_name: The load combination to get the stiffness matrix for. Defaults to 'Combo 1'.
+        The elastic stiffness matrix is returned in scipy's sparse COO format by default, which
+        reduces memory usage and can be easily converted to other formats.
+
+        :param combo_name: The load combination to get the elastic stiffness matrix for. Defaults to 'Combo 1'.
         :type combo_name: str, optional
         :param log: Prints updates to the console if set to True. Defaults to False.
         :type log: bool, optional
@@ -1409,17 +1599,23 @@ class FEModel3D():
         :param sparse: Returns a sparse matrix if set to True, and a dense matrix otherwise.
                        Defaults to True.
         :type sparse: bool, optional
-        :return: The global stiffness matrix for the structure.
+        :return: The global elastic stiffness matrix for the structure.
         :rtype: ndarray or coo_matrix
         """
 
         # Determine if a sparse matrix has been requested
         if sparse == True:
-            # The stiffness matrix will be stored as a scipy `coo_matrix`. Scipy's documentation states that this type of matrix is ideal for efficient construction of finite element matrices. When converted to another format, the `coo_matrix` sums values at the same (i, j) index. We'll build the matrix from three lists.
-            row, col, data = [], [], []
+            # Instead of pushing one entry at a time, we keep batched row/col/data arrays
+            # per element and concatenate once. This drastically cuts Python overhead.
+            # Initialize the list of per-element row vectors for later concatenation.
+            row_parts: list[np.ndarray] = []
+            # Initialize the list of per-element column vectors for later concatenation.
+            col_parts: list[np.ndarray] = []
+            # Initialize the list of per-element data vectors for later concatenation.
+            data_parts: list[np.ndarray] = []
         else:
             # Initialize a dense matrix of zeros
-            K = np.zeros((len(self.nodes)*6, len(self.nodes)*6))
+            Ke = np.zeros((len(self.nodes)*6, len(self.nodes)*6))
 
         # Add stiffness terms for each nodal spring in the model
         if log: print('- Adding nodal spring support stiffness terms to global stiffness matrix')
@@ -1431,72 +1627,102 @@ class FEModel3D():
                 # Check for an active spring support
                 if node.spring_DX[2] == True:
                     m, n = node.ID*6, node.ID*6
+                    # Cache the spring stiffness value once for reuse below.
+                    val = float(node.spring_DX[0])
                     if sparse == True:
-                        data.append(float(node.spring_DX[0]))
-                        row.append(m)
-                        col.append(n)
+                        # Record the row index associated with the restrained DOF.
+                        row_parts.append(np.array([m], dtype=np.int64))
+                        # Record the column index associated with the same DOF.
+                        col_parts.append(np.array([n], dtype=np.int64))
+                        # Record the spring stiffness contribution for this DOF.
+                        data_parts.append(np.array([val], dtype=float))
                     else:
-                        K[m, n] += float(node.spring_DX[0])
+                        Ke[m, n] += val
 
             if node.spring_DY[0] is not None:
 
                 # Check for an active spring support
                 if node.spring_DY[2] == True:
                     m, n = node.ID*6 + 1, node.ID*6 + 1
+                    # Capture the Y-direction spring stiffness once per DOF.
+                    val = float(node.spring_DY[0])
                     if sparse == True:
-                        data.append(float(node.spring_DY[0]))
-                        row.append(m)
-                        col.append(n)
+                        # Store the row index for the Y spring term.
+                        row_parts.append(np.array([m], dtype=np.int64))
+                        # Store the column index for the Y spring term.
+                        col_parts.append(np.array([n], dtype=np.int64))
+                        # Store the spring stiffness coefficient for this DOF.
+                        data_parts.append(np.array([val], dtype=float))
                     else:
-                        K[m, n] += float(node.spring_DY[0])
+                        Ke[m, n] += val
 
             if node.spring_DZ[0] is not None:
 
                 # Check for an active spring support
                 if node.spring_DZ[2] == True:
                     m, n = node.ID*6 + 2, node.ID*6 + 2
+                    # Capture the Z-direction spring stiffness once per DOF.
+                    val = float(node.spring_DZ[0])
                     if sparse == True:
-                        data.append(float(node.spring_DZ[0]))
-                        row.append(m)
-                        col.append(n)
+                        # Store the row index for the Z spring contribution.
+                        row_parts.append(np.array([m], dtype=np.int64))
+                        # Store the column index for the Z spring contribution.
+                        col_parts.append(np.array([n], dtype=np.int64))
+                        # Store the spring stiffness magnitude itself.
+                        data_parts.append(np.array([val], dtype=float))
                     else:
-                        K[m, n] += float(node.spring_DZ[0])
+                        Ke[m, n] += val
 
             if node.spring_RX[0] is not None:
 
                 # Check for an active spring support
                 if node.spring_RX[2] == True:
                     m, n = node.ID*6 + 3, node.ID*6 + 3
+                    # Capture the rotational X-direction spring stiffness.
+                    val = float(node.spring_RX[0])
                     if sparse == True:
-                        data.append(float(node.spring_RX[0]))
-                        row.append(m)
-                        col.append(n)
+                        # Store the row index for the RX spring.
+                        row_parts.append(np.array([m], dtype=np.int64))
+                        # Store the column index for the RX spring.
+                        col_parts.append(np.array([n], dtype=np.int64))
+                        # Store the rotational stiffness value for RX.
+                        data_parts.append(np.array([val], dtype=float))
                     else:
-                        K[m, n] += float(node.spring_RX[0])
+                        Ke[m, n] += val
 
             if node.spring_RY[0] is not None:
 
                 # Check for an active spring support
                 if node.spring_RY[2] == True:
                     m, n = node.ID*6 + 4, node.ID*6 + 4
+                    # Capture the rotational Y-direction spring stiffness.
+                    val = float(node.spring_RY[0])
                     if sparse == True:
-                        data.append(float(node.spring_RY[0]))
-                        row.append(m)
-                        col.append(n)
+                        # Store the row index for the RY spring.
+                        row_parts.append(np.array([m], dtype=np.int64))
+                        # Store the column index for the RY spring.
+                        col_parts.append(np.array([n], dtype=np.int64))
+                        # Store the rotational stiffness value for RY.
+                        data_parts.append(np.array([val], dtype=float))
                     else:
-                        K[m, n] += float(node.spring_RY[0])
+                        Ke[m, n] += val
 
             if node.spring_RZ[0] is not None:
 
                 # Check for an active spring support
                 if node.spring_RZ[2] == True:
                     m, n = node.ID*6 + 5, node.ID*6 + 5
+                    # Capture the rotational Z-direction spring stiffness.
+                    val = float(node.spring_RZ[0])
                     if sparse == True:
-                        data.append(float(node.spring_RZ[0]))
-                        row.append(m)
-                        col.append(n)
+                        # Store the row index for the RZ spring.
+                        row_parts.append(np.array([m], dtype=np.int64))
+                        # Store the column index for the RZ spring.
+                        col_parts.append(np.array([n], dtype=np.int64))
+                        # Store the rotational stiffness value for RZ.
+                        data_parts.append(np.array([val], dtype=float))
                     else:
-                        K[m, n] += float(node.spring_RZ[0])
+                        Ke[m, n] += val
 
         # Add stiffness terms for each spring in the model
         if log: print('- Adding spring stiffness terms to global stiffness matrix')
@@ -1504,40 +1730,19 @@ class FEModel3D():
 
             if spring.active[combo_name] == True:
 
-                # Get the spring's global stiffness matrix
-                # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-                spring_K = spring.K()
+                # Build the DOF index vector once and add the whole 12x12 block in one shot.
+                # This mirrors the old nested loops but pushes the work into numpy.
+                # Capture the full set of i/j DOF indices for this spring element.
+                dofs = self._build_dof_vector(spring.i_node, spring.j_node)
+                # Grab the spring's already-transformed global stiffness matrix.
+                spring_Ke = spring.Ke()
 
-                # Step through each term in the spring's stiffness matrix
-                # 'a' & 'b' below are row/column indices in the spring's stiffness matrix
-                # 'm' & 'n' are corresponding row/column indices in the global stiffness matrix
-                for a in range(12):
-
-                    # Determine if index 'a' is related to the i-node or j-node
-                    if a < 6:
-                        # Find the corresponding index 'm' in the global stiffness matrix
-                        m = spring.i_node.ID*6 + a
-                    else:
-                        # Find the corresponding index 'm' in the global stiffness matrix
-                        m = spring.j_node.ID*6 + (a-6)
-
-                    for b in range(12):
-
-                        # Determine if index 'b' is related to the i-node or j-node
-                        if b < 6:
-                            # Find the corresponding index 'n' in the global stiffness matrix
-                            n = spring.i_node.ID*6 + b
-                        else:
-                            # Find the corresponding index 'n' in the global stiffness matrix
-                            n = spring.j_node.ID*6 + (b-6)
-
-                        # Now that 'm' and 'n' are known, place the term in the global stiffness matrix
-                        if sparse == True:
-                            row.append(m)
-                            col.append(n)
-                            data.append(spring_K[a, b])
-                        else:
-                            K[m, n] += spring_K[a, b]
+                if sparse == True:
+                    # Convert the spring block into sparse row/col/data pieces.
+                    self._append_sparse_block(dofs, spring_Ke, row_parts, col_parts, data_parts)
+                else:
+                    # Add the spring block directly to the dense global matrix.
+                    self._add_dense_block(Ke, dofs, spring_Ke)
 
         # Add stiffness terms for each physical member in the model
         if log: print('- Adding member stiffness terms to global stiffness matrix')
@@ -1549,40 +1754,19 @@ class FEModel3D():
                 # Step through each sub-member in the physical member and add terms
                 for member in phys_member.sub_members.values():
 
-                    # Get the member's global stiffness matrix
-                    # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-                    member_K = member.K()
+                    # Build the member DOF vector once so we can add the entire 12x12 block,
+                    # keeping parity with the previous (i,j) nested summation.
+                    # Capture the member's i/j DOFs for subsequent block placement.
+                    dofs = self._build_dof_vector(member.i_node, member.j_node)
+                    # Grab the member's global stiffness matrix.
+                    member_Ke = member.Ke()
 
-                    # Step through each term in the member's stiffness matrix
-                    # 'a' & 'b' below are row/column indices in the member's stiffness matrix
-                    # 'm' & 'n' are corresponding row/column indices in the global stiffness matrix
-                    for a in range(12):
-
-                        # Determine if index 'a' is related to the i-node or j-node
-                        if a < 6:
-                            # Find the corresponding index 'm' in the global stiffness matrix
-                            m = member.i_node.ID*6 + a
-                        else:
-                            # Find the corresponding index 'm' in the global stiffness matrix
-                            m = member.j_node.ID*6 + (a-6)
-
-                        for b in range(12):
-
-                            # Determine if index 'b' is related to the i-node or j-node
-                            if b < 6:
-                                # Find the corresponding index 'n' in the global stiffness matrix
-                                n = member.i_node.ID*6 + b
-                            else:
-                                # Find the corresponding index 'n' in the global stiffness matrix
-                                n = member.j_node.ID*6 + (b-6)
-
-                            # Now that 'm' and 'n' are known, place the term in the global stiffness matrix
-                            if sparse == True:
-                                row.append(m)
-                                col.append(n)
-                                data.append(member_K[a, b])
-                            else:
-                                K[m, n] += member_K[a, b]
+                    if sparse == True:
+                        # Append the member block into the sparse assembly lists.
+                        self._append_sparse_block(dofs, member_Ke, row_parts, col_parts, data_parts)
+                    else:
+                        # Inject the member block into the dense matrix via vectorized indexing.
+                        self._add_dense_block(Ke, dofs, member_Ke)
 
         # Add stiffness terms for each quadrilateral in the model
         if log: print('- Adding quadrilateral stiffness terms to global stiffness matrix')
@@ -1590,50 +1774,18 @@ class FEModel3D():
 
             # Get the quadrilateral's global stiffness matrix
             # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-            quad_K = quad.K()
+            quad_Ke = quad.Ke()
+            # Four nodes -> 24 DOFs. The helper keeps those indices contiguous so the
+            # full block can be added without manual bookkeeping.
+            # Build the 24-entry DOF vector for the quadrilateral element.
+            dofs = self._build_dof_vector(quad.i_node, quad.j_node, quad.m_node, quad.n_node)
 
-            # Step through each term in the quadrilateral's stiffness matrix
-            # 'a' & 'b' below are row/column indices in the quadrilateral's stiffness matrix
-            # 'm' & 'n' are corresponding row/column indices in the global stiffness matrix
-            for a in range(24):
-
-                # Determine which node the index 'a' is related to
-                if a < 6:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = quad.i_node.ID*6 + a
-                elif a < 12:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = quad.j_node.ID*6 + (a - 6)
-                elif a < 18:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = quad.m_node.ID*6 + (a - 12)
-                else:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = quad.n_node.ID*6 + (a - 18)
-
-                for b in range(24):
-
-                    # Determine which node the index 'b' is related to
-                    if b < 6:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = quad.i_node.ID*6 + b
-                    elif b < 12:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = quad.j_node.ID*6 + (b - 6)
-                    elif b < 18:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = quad.m_node.ID*6 + (b - 12)
-                    else:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = quad.n_node.ID*6 + (b - 18)
-
-                    # Now that 'm' and 'n' are known, place the term in the global stiffness matrix
-                    if sparse == True:
-                        row.append(m)
-                        col.append(n)
-                        data.append(quad_K[a, b])
-                    else:
-                        K[m, n] += quad_K[a, b]
+            if sparse == True:
+                # Append the quad block contributions to the sparse assembly lists.
+                self._append_sparse_block(dofs, quad_Ke, row_parts, col_parts, data_parts)
+            else:
+                # Add the quad block directly to the dense matrix.
+                self._add_dense_block(Ke, dofs, quad_Ke)
 
         # Add stiffness terms for each plate in the model
         if log: print('- Adding plate stiffness terms to global stiffness matrix')
@@ -1641,69 +1793,46 @@ class FEModel3D():
 
             # Get the plate's global stiffness matrix
             # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-            plate_K = plate.K()
+            plate_Ke = plate.Ke()
+            # Same concept as the quad above, but for the rectangular plate element.
+            # Build the DOF vector for the plate's four nodes.
+            dofs = self._build_dof_vector(plate.i_node, plate.j_node, plate.m_node, plate.n_node)
 
-            # Step through each term in the plate's stiffness matrix
-            # 'a' & 'b' below are row/column indices in the plate's stiffness matrix
-            # 'm' & 'n' are corresponding row/column indices in the global stiffness matrix
-            for a in range(24):
-
-                # Determine which node the index 'a' is related to
-                if a < 6:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = plate.i_node.ID*6 + a
-                elif a < 12:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = plate.j_node.ID*6 + (a - 6)
-                elif a < 18:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = plate.m_node.ID*6 + (a - 12)
-                else:
-                    # Find the corresponding index 'm' in the global stiffness matrix
-                    m = plate.n_node.ID*6 + (a - 18)
-
-                for b in range(24):
-
-                    # Determine which node the index 'b' is related to
-                    if b < 6:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = plate.i_node.ID*6 + b
-                    elif b < 12:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = plate.j_node.ID*6 + (b - 6)
-                    elif b < 18:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = plate.m_node.ID*6 + (b - 12)
-                    else:
-                        # Find the corresponding index 'n' in the global stiffness matrix
-                        n = plate.n_node.ID*6 + (b - 18)
-
-                    # Now that 'm' and 'n' are known, place the term in the global stiffness matrix
-                    if sparse == True:
-                        row.append(m)
-                        col.append(n)
-                        data.append(plate_K[a, b])
-                    else:
-                        K[m, n] += plate_K[a, b]
+            if sparse == True:
+                # Append the plate block contributions to the sparse assembly lists.
+                self._append_sparse_block(dofs, plate_Ke, row_parts, col_parts, data_parts)
+            else:
+                # Add the plate block directly to the dense matrix.
+                self._add_dense_block(Ke, dofs, plate_Ke)
 
         if sparse:
-            # The stiffness matrix will be stored as a scipy `coo_matrix`. Scipy's
-            # documentation states that this type of matrix is ideal for efficient
-            # construction of finite element matrices. When converted to another
-            # format, the `coo_matrix` sums values at the same (i, j) index.
-            row = np.array(row)
-            col = np.array(col)
-            data = np.array(data)
-            K = sp.sparse.coo_matrix((data, (row, col)), shape=(len(self.nodes)*6, len(self.nodes)*6))
+            # Concatenate the per-element contributions into the vectors scipy expects.
+            if row_parts:
+                # Collapse all stored row chunks into one contiguous vector.
+                row = np.concatenate(row_parts)
+                # Collapse all stored column chunks into one contiguous vector.
+                col = np.concatenate(col_parts)
+                # Collapse all stored data chunks into one contiguous vector.
+                data = np.concatenate(data_parts)
+            else:
+                # Provide empty row vector when no elements contributed (edge case).
+                row = np.array([], dtype=np.int64)
+                # Provide empty column vector when no elements contributed (edge case).
+                col = np.array([], dtype=np.int64)
+                # Provide empty data vector when no elements contributed (edge case).
+                data = np.array([], dtype=float)
+
+            # Build the sparse COO matrix from the assembled vectors.
+            Ke = sp.sparse.coo_matrix((data, (row, col)), shape=(len(self.nodes)*6, len(self.nodes)*6))
 
         # Check that there are no nodal instabilities
         if check_stability:
             if log: print('- Checking nodal stability')
-            if sparse: Analysis._check_stability(self, K.tocsr())
-            else: Analysis._check_stability(self, K)
+            if sparse: Analysis._check_stability(self, Ke.tocsr(), log)
+            else: Analysis._check_stability(self, Ke, log)
 
-        # Return the global stiffness matrix
-        return K
+        # Return the global elastic stiffness matrix
+        return Ke
 
     def Kg(self, combo_name='Combo 1', log=False, sparse=True, first_step=True):
         """Returns the model's global geometric stiffness matrix. Geometric stiffness of plates is not considered.
@@ -1721,10 +1850,10 @@ class FEModel3D():
         """
 
         if sparse == True:
-            # Initialize a zero matrix to hold all the stiffness terms. The matrix will be stored as a scipy sparse `lil_matrix`. This matrix format has several advantages. It uses less memory if the matrix is sparse, supports slicing, and can be converted to other formats (sparse or dense) later on for mathematical operations.
-            Kg = sp.sparse.lil_matrix((len(self.nodes)*6, len(self.nodes)*6))
+            # The geometric stiffness matrix will be stored as a scipy `coo_matrix`. Scipy's documentation states that this type of matrix is ideal for efficient construction of finite element matrices. When converted to another format, the `coo_matrix` sums values at the same (i, j) index. We'll build the matrix from three lists.
+            row, col, data = [], [], []
         else:
-            Kg = np.zeros(len(self.nodes)*6, len(self.nodes)*6)
+            Kg = np.zeros((len(self.nodes)*6, len(self.nodes)*6))
 
         # Add stiffness terms for each physical member in the model
         if log:
@@ -1747,9 +1876,16 @@ class FEModel3D():
                         # For the first load step take P = 0
                         P = 0
                     else:
-                        # Calculate the member axial force due to axial strain
-                        d = member.d(combo_name)
-                        P = E*A/L*(d[6, 0] - d[0, 0])
+                        if self.solution == 'Pushover':
+                            # Use the axial force at the current nonlinear/inelastic load step. In
+                            # a pushover, member forces are built up step by step rather than
+                            # calculated from the total displacements, because a member with
+                            # plastic hinges no longer follows the elastic relationship f = k*d.
+                            P = member._axial_force_nonlin(combo_name)
+                        else:
+                            # Calculate the member axial force due to linear/elastic axial strain
+                            d = member.d(combo_name)
+                            P = E*A/L*(d[6, 0] - d[0, 0])
 
                     # Get the member's global stiffness matrix
                     # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
@@ -1779,7 +1915,19 @@ class FEModel3D():
                                 n = member.j_node.ID*6 + (b-6)
 
                             # Now that 'm' and 'n' are known, place the term in the global stiffness matrix
-                            Kg[m, n] += member_Kg[(a, b)]
+                            if sparse == True:
+                                row.append(m)
+                                col.append(n)
+                                data.append(member_Kg[(a, b)])
+                            else:
+                                Kg[m, n] += member_Kg[(a, b)]
+
+        if sparse:
+            # Convert the row, col, data lists to numpy arrays and create the COO matrix
+            row = np.array(row)
+            col = np.array(col)
+            data = np.array(data)
+            Kg = sp.sparse.coo_matrix((data, (row, col)), shape=(len(self.nodes)*6, len(self.nodes)*6))
 
         # Return the global geometric stiffness matrix
         return Kg
@@ -1913,8 +2061,13 @@ class FEModel3D():
 
         # Check if a sparse matrix has been requested
         if sparse == True:
-            # The mass matrix will be stored as a scipy `coo_matrix`. Scipy's documentation states that this type of matrix is ideal for efficient construction of finite element matrices. When converted to another format, the `coo_matrix` sums values at the same (i, j) index. We'll build the matrix from three lists.
-            row, col, data = [], [], []
+            # Reuse the same block-based storage approach used for the stiffness matrix.
+            # Initialize list to collect row index vectors per element for mass assembly.
+            row_parts: list[np.ndarray] = []
+            # Initialize list to collect column index vectors per element for mass assembly.
+            col_parts: list[np.ndarray] = []
+            # Initialize list to collect data vectors per element for mass assembly.
+            data_parts: list[np.ndarray] = []
         else:
             # Initialize a dense matrix of zeros
             M = np.zeros((len(self.nodes)*6, len(self.nodes)*6))
@@ -1931,28 +2084,18 @@ class FEModel3D():
                 # Step through each submember in this physical member
                 for member in phys_member.sub_members.values():
 
-                    # Get the combined mass matrix from member
                     member_M = member.M(mass_combo_name, mass_direction, gravity)
+                    # Reuse the same DOF layout as stiffness assembly so mass and stiffness
+                    # stay aligned term-by-term.
+                    # Build the DOF vector shared with stiffness for consistency.
+                    dofs = self._build_dof_vector(member.i_node, member.j_node)
 
-                    # Assembly logic remains the same as stiffness matrix assembly logic
-                    for a in range(12):
-                        if a < 6:
-                            m = member.i_node.ID*6 + a
-                        else:
-                            m = member.j_node.ID*6 + (a - 6)
-
-                        for b in range(12):
-                            if b < 6:
-                                n = member.i_node.ID*6 + b
-                            else:
-                                n = member.j_node.ID*6 + (b - 6)
-
-                            if sparse:
-                                row.append(m)
-                                col.append(n)
-                                data.append(member_M[a, b])
-                            else:
-                                M[m, n] += member_M[a, b]
+                    if sparse:
+                        # Append the member mass block into the sparse lists.
+                        self._append_sparse_block(dofs, member_M, row_parts, col_parts, data_parts)
+                    else:
+                        # Inject the member mass block into the dense matrix.
+                        self._add_dense_block(M, dofs, member_M)
 
         if log:
             print(f' - Converting nodal loads from combo: {mass_combo_name} to mass (translation only)')
@@ -1963,26 +2106,37 @@ class FEModel3D():
             # Get node's mass matrix (translation only, so set characteristic length to `None`)
             node_m = node.M(mass_combo_name, mass_direction, gravity, characteristic_length=None)
 
-            # Add to global mass matrix
-            for a in range(6):
+            # Node-only mass contributes translational DOFs. The helper still works even
+            # though only one node is supplied.
+            # Build the DOF vector for this single node's translational DOFs.
+            dofs = self._build_dof_vector(node)
 
-                for b in range(6):
-
-                    if node_m[a, b] != 0:
-
-                        m = node.ID*6 + a
-                        n = node.ID*6 + b
-
-                        if sparse:
-                            row.append(m)
-                            col.append(n)
-                            data.append(node_m[a, b])
-                        else:
-                            M[m, n] += node_m[a, b]
+            if sparse:
+                # Append the nodal mass block into the sparse lists.
+                self._append_sparse_block(dofs, node_m, row_parts, col_parts, data_parts)
+            else:
+                # Add the nodal mass block directly into the dense matrix.
+                self._add_dense_block(M, dofs, node_m)
 
         # Add sparse option
         if sparse:
-            M = sp.sparse.coo_matrix((np.array(data), (np.array(row), np.array(col))), shape=(len(self.nodes)*6, len(self.nodes)*6))
+            if row_parts:
+                # Concatenate all row vectors contributed by members and nodes.
+                row = np.concatenate(row_parts)
+                # Concatenate all column vectors contributed by members and nodes.
+                col = np.concatenate(col_parts)
+                # Concatenate all data vectors contributed by members and nodes.
+                data = np.concatenate(data_parts)
+            else:
+                # Provide empty row vector when no mass contributions exist.
+                row = np.array([], dtype=np.int64)
+                # Provide empty column vector when no mass contributions exist.
+                col = np.array([], dtype=np.int64)
+                # Provide empty data vector when no mass contributions exist.
+                data = np.array([], dtype=float)
+
+            # Build the sparse COO mass matrix from the assembled vectors.
+            M = sp.sparse.coo_matrix((data, (row, col)), shape=(len(self.nodes)*6, len(self.nodes)*6))
 
         # At this point, we have M, but there could be zero terms along the diagonal indicating DOFs without mass. We'll add an insignificant mass to those terms to get the matrix to solve.
 
@@ -2030,89 +2184,37 @@ class FEModel3D():
         # Initialize a zero vector to hold all the terms
         FER = np.zeros((len(self.nodes) * 6, 1))
 
-        # Step through each physical member in the model
+        # Step through each physical member in the model; each sub-member reports a 12x1 block
+        # that already lives in global coordinates, so we can drop it straight onto the matching
+        # DOFs without touching individual entries.
         for phys_member in self.members.values():
 
             # Step through each sub-member and add terms
             for member in phys_member.sub_members.values():
 
-                # Get the member's global fixed end reaction vector
-                # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-                member_FER = member.FER(combo_name)
+                # Grab the member's fixed-end reactions and add the entire 12x1 block
+                # directly at the matching DOF locations. Casting/reshaping makes sure we have
+                # a flat float vector that aligns with the DOF helper ordering.
+                member_FER = np.asarray(member.FER(combo_name), dtype=float).reshape(-1)
+                dofs = self._build_dof_vector(member.i_node, member.j_node)
+                FER[dofs, 0] += member_FER
 
-                # Step through each term in the member's fixed end reaction vector
-                # 'a' below is the row index in the member's fixed end reaction vector
-                # 'm' below is the corresponding row index in the global fixed end reaction vector
-                for a in range(12):
-
-                    # Determine if index 'a' is related to the i-node or j-node
-                    if a < 6:
-                        # Find the corresponding index 'm' in the global fixed end reaction vector
-                        m = member.i_node.ID * 6 + a
-                    else:
-                        # Find the corresponding index 'm' in the global fixed end reaction vector
-                        m = member.j_node.ID * 6 + (a - 6)
-
-                    # Now that 'm' is known, place the term in the global fixed end reaction vector
-                    FER[m, 0] += member_FER[a, 0]
-
-        # Add terms for each rectangle in the model
+        # Repeat the same block-based add for rectangular plates (24x1 reaction blocks).
         for plate in self.plates.values():
 
-            # Get the quadrilateral's global fixed end reaction vector
-            # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-            plate_FER = plate.FER(combo_name)
+            # Add the 24x1 plate reactions with the same DOF helper used for stiffness/mass so
+            # the indexing stays consistent across every assembler.
+            plate_FER = np.asarray(plate.FER(combo_name), dtype=float).reshape(-1)
+            dofs = self._build_dof_vector(plate.i_node, plate.j_node, plate.m_node, plate.n_node)
+            FER[dofs, 0] += plate_FER
 
-            # Step through each term in the quadrilateral's fixed end reaction vector
-            # 'a' below is the row index in the quadrilateral's fixed end reaction vector
-            # 'm' below is the corresponding row index in the global fixed end reaction vector
-            for a in range(24):
-
-                # Determine if index 'a' is related to the i-node, j-node, m-node, or n-node
-                if a < 6:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = plate.i_node.ID*6 + a
-                elif a < 12:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = plate.j_node.ID*6 + (a - 6)
-                elif a < 18:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = plate.m_node.ID*6 + (a - 12)
-                else:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = plate.n_node.ID*6 + (a - 18)
-
-                # Now that 'm' is known, place the term in the global fixed end reaction vector
-                FER[m, 0] += plate_FER[a, 0]
-
-        # Add terms for each quadrilateral in the model
+        # Quadrilaterals follow the same pattern: 24x1 block dropped in via the DOF helper.
         for quad in self.quads.values():
 
-            # Get the quadrilateral's global fixed end reaction vector
-            # Storing it as a local variable eliminates the need to rebuild it every time a term is needed
-            quad_FER = quad.FER(combo_name)
-
-            # Step through each term in the quadrilateral's fixed end reaction vector
-            # 'a' below is the row index in the quadrilateral's fixed end reaction vector
-            # 'm' below is the corresponding row index in the global fixed end reaction vector
-            for a in range(24):
-
-                # Determine if index 'a' is related to the i-node, j-node, m-node, or n-node
-                if a < 6:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = quad.i_node.ID*6 + a
-                elif a < 12:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = quad.j_node.ID*6 + (a - 6)
-                elif a < 18:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = quad.m_node.ID*6 + (a - 12)
-                else:
-                    # Find the corresponding index 'm' in the global fixed end reaction vector
-                    m = quad.n_node.ID*6 + (a - 18)
-
-                # Now that 'm' is known, place the term in the global fixed end reaction vector
-                FER[m, 0] += quad_FER[a, 0]
+            # Add the 24x1 quad reactions in a single vectorized write via the DOF helper.
+            quad_FER = np.asarray(quad.FER(combo_name), dtype=float).reshape(-1)
+            dofs = self._build_dof_vector(quad.i_node, quad.j_node, quad.m_node, quad.n_node)
+            FER[dofs, 0] += quad_FER
 
         # Return the global fixed end reaction vector
         return FER
@@ -2133,32 +2235,39 @@ class FEModel3D():
         # Get the load combination for the given 'combo_name'
         combo = self.load_combos[combo_name]
 
+        # Map load direction strings to their DOF offsets once so we do not re-run the
+        # if/elif ladder for every single nodal load.
+        dof_lookup = {'FX': 0, 'FY': 1, 'FZ': 2, 'MX': 3, 'MY': 4, 'MZ': 5}
+
         # Add terms for each node in the model
         for node in self.nodes.values():
 
-            # Get the node's ID
-            ID = node.ID
+            # Accumulate this node's six DOF loads locally before writing to the global vector.
+            # This keeps the code vectorized and avoids hammering the global array for every
+            # individual load tuple.
+            local = np.zeros(6, dtype=float)
 
-            # Step through each load factor in the load combination
-            for case, factor in combo.factors.items():
+            for direction, magnitude, case in node.NodeLoads:
+                # Look up the combo factor once per load; loads from unrelated cases are skipped
+                # immediately instead of falling through nested conditionals.
+                factor = combo.factors.get(case)
+                if factor is None:
+                    continue
 
-                # Add the node's loads to the global nodal load vector
-                for load in node.NodeLoads:
+                # Normalize the direction string and map it to the correct DOF slot. Unknown
+                # direction labels are ignored to match the previous behavior.
+                idx = dof_lookup.get(direction.upper())
+                if idx is None:
+                    continue  # Ignore load types outside the standard 6 DOFs
 
-                    if load[2] == case:
+                # Add the scaled load into the local 6-entry accumulator.
+                local[idx] += factor * magnitude
 
-                        if load[0] == 'FX':
-                            P[ID*6 + 0, 0] += factor*load[1]
-                        elif load[0] == 'FY':
-                            P[ID*6 + 1, 0] += factor*load[1]
-                        elif load[0] == 'FZ':
-                            P[ID*6 + 2, 0] += factor*load[1]
-                        elif load[0] == 'MX':
-                            P[ID*6 + 3, 0] += factor*load[1]
-                        elif load[0] == 'MY':
-                            P[ID*6 + 4, 0] += factor*load[1]
-                        elif load[0] == 'MZ':
-                            P[ID*6 + 5, 0] += factor*load[1]
+            # Once all loads for this node are tallied, drop the 6x1 block into the global
+            # vector via the DOF helper. Empty accumulators are skipped to avoid pointless writes.
+            if np.any(local):
+                dofs = self._build_dof_vector(node)
+                P[dofs, 0] += local
 
         # Return the global nodal force vector
         return P
@@ -2176,8 +2285,122 @@ class FEModel3D():
         # Return the global displacement vector
         return self._D[combo_name]
 
-    def analyze_linear(self, log=False, check_stability=True, check_statics=False, sparse=True, combo_tags=None):
+    @staticmethod
+    def _solve_combo_linear_worker(
+        model: FEModel3D,
+        combo: LoadCombo,
+        K11: Any,  # scipy sparse matrix or ndarray
+        K11_factored: Any,  # SuperLU object or LU factorization tuple
+        K12: Any,  # scipy sparse matrix or ndarray
+        K12_csr: Any,  # scipy csr_matrix or None
+        D2: NDArray[float64],
+        D1_indices: list[int],
+        D2_indices: list[int],
+        sparse: bool,
+        check_stability: bool = False,
+    ) -> tuple[LoadCombo, NDArray[float64] | list[Any]]:
+        """Worker function to solve a single load combination.
+
+        This function can be called directly (sequential) or via ThreadPoolExecutor
+        (parallel on free-threaded Python 3.14t).
+
+        :param model: The finite element model
+        :param combo: The load combination to solve
+        :param K11: The partitioned stiffness matrix
+        :param K11_factored: The factored K11 matrix (SuperLU for sparse, LU tuple for dense)
+        :param K12: The K12 partition matrix
+        :param K12_csr: The K12 partition in CSR format (for sparse solve)
+        :param D2: Known displacements vector
+        :param D1_indices: Indices for unknown displacements
+        :param D2_indices: Indices for known displacements
+        :param sparse: Whether to use sparse solver
+        :return: Tuple of (combo, displacement vector)
+        """
+        # Get the partitioned global fixed end reaction vector
+        FER1, FER2 = Analysis._partition(model, model.FER(combo.name), D1_indices, D2_indices)
+
+        # Get the partitioned global nodal force vector
+        P1, P2 = Analysis._partition(model, model.P(combo.name), D1_indices, D2_indices)
+
+        # Calculate the global displacement vector
+        if K11.shape == (0, 0):
+            # All displacements are known, so disp1 is an empty vector
+            disp1 = []
+        else:
+            # Calculate the unknown displacements disp1
+            if sparse:
+                # Use the factored sparse matrix (SuperLU object)
+                # The solve method of SuperLU performs back-substitution
+                rhs = subtract(subtract(P1, FER1), K12_csr @ D2)
+                disp1 = K11_factored.solve(rhs)
+                disp1 = disp1.reshape(len(disp1), 1)
+            else:
+                # Use the factored dense matrix (LU factorization tuple)
+                rhs = subtract(subtract(P1, FER1), matmul(K12, D2))
+                disp1 = _lu_solve_shared(K11_factored, rhs)
+
+            # Check for NaN or Inf values which indicate a singular matrix
+            if np.any(np.isnan(disp1)) or np.any(np.isinf(disp1)):
+                raise ValueError(f"Solution for combo '{combo.name}' contains NaN or Inf values - matrix is singular")
+
+            # Upstream's global-instability check: a singular K11 can factor and solve to finite
+            # but meaningless values, which show up as an O(1) equilibrium residual.
+            if check_stability:
+                rhs_norm = np.linalg.norm(rhs)
+                residual = np.linalg.norm(K11 @ disp1 - rhs)
+                if (residual > 1e-6 * rhs_norm) if rhs_norm > 0 else (np.linalg.norm(disp1) > 1e-6):
+                    raise ValueError(f"Solution for combo '{combo.name}' does not satisfy equilibrium - matrix is singular")
+
+        return (combo, disp1)
+
+    def _handle_solve_error(self, error: Exception, combo_name: str, log: bool = False) -> None:
+        """Handle errors during load combination solving with diagnostics.
+
+        :param error: The exception that was raised
+        :param combo_name: Name of the load combination that failed
+        :param log: Prints verbose diagnostics to the console if set to True. Default is False.
+        :raises Analysis.AnalysisError: Always raises after diagnostics
+        """
+        from Pynite.Diagnostics import ModelDiagnostics
+
+        # Run diagnostics for singular matrix errors
+        if 'singular' in str(error).lower():
+            diagnostics = ModelDiagnostics(self)
+            report = diagnostics.run_full_diagnosis()
+            diagnostic_text = report.format(verbose=True)
+            concise_text = report.format(verbose=False)
+
+            if log:
+                print('')
+                print('=' * 60)
+                print(f'ANALYSIS FAILED - Error in load combination {combo_name}')
+                print('=' * 60)
+                print('')
+                print(f'Error: {str(error)}')
+                print('')
+                print(diagnostic_text)
+
+            raise Analysis.AnalysisError(
+                'The stiffness matrix is singular (structure is unstable)',
+                diagnostic_text,
+                concise_text,
+                report.to_dict_list()
+            ) from error
+        else:
+            raise error
+
+    def analyze_linear(self, log: bool = False, check_stability: bool = True, check_statics: bool = False, sparse: bool = True, combo_tags: list[str] | None = None) -> None:
         """Performs first-order static analysis. This analysis procedure is much faster since it only assembles the global stiffness matrix once, rather than once for each load combination. It is not appropriate when non-linear behavior such as tension/compression only analysis or P-Delta analysis are required.
+
+        On Python 3.14t (free-threaded build), this method automatically uses parallel processing
+        for improved performance when analyzing 4 or more load combinations, if it is called from
+        the main thread. Called from another thread, it assumes the caller is already analyzing
+        models in parallel and solves the combinations one at a time. The sparse solver
+        only runs in parallel on scipy 1.18.1 or newer; on older scipy, concurrent
+        ``SuperLU.solve`` calls corrupt the heap, so those combinations are solved one at a time.
+        Callers that run Pynite on many threads should set ``OPENBLAS_NUM_THREADS=1`` before
+        numpy is imported: with many Python threads calling numpy at once, larger OpenBLAS
+        thread counts can be dozens of times slower.
 
         :param log: Prints the analysis log to the console if set to True. Default is False.
         :type log: bool, optional
@@ -2187,6 +2410,8 @@ class FEModel3D():
         :type check_statics: bool, optional
         :param sparse: Indicates whether the sparse matrix solver should be used. A matrix can be considered sparse or dense depening on how many zero terms there are. Structural stiffness matrices often contain many zero terms. The sparse solver can offer faster solutions for such matrices. Using the sparse solver on dense matrices may lead to slower solution times. Be sure ``scipy`` is installed to use the sparse solver. Default is True.
         :type sparse: bool, optional
+        :param combo_tags: Optional list of load combination tags to filter which combinations are analyzed. If None, all combinations are analyzed.
+        :type combo_tags: list, optional
         :raises Exception: Occurs when a singular stiffness matrix is found. This indicates an unstable structure has been modeled.
         """
 
@@ -2194,10 +2419,10 @@ class FEModel3D():
             print('+-------------------+')
             print('| Analyzing: Linear |')
             print('+-------------------+')
-
+        
         # Import `scipy` features if the sparse solver is being used
         if sparse == True:
-            from scipy.sparse.linalg import spsolve
+            from scipy.sparse.linalg import splu
 
         # Prepare the model for analysis
         Analysis._prepare_model(self)
@@ -2209,50 +2434,109 @@ class FEModel3D():
         # Note that for linear analysis the stiffness matrix can be obtained for any load combination, as it's the same for all of them
         combo_name = list(self.load_combos.keys())[0]
         if sparse == True:
-            K11, K12, K21, K22 = Analysis._partition(self, self.K(combo_name, log, check_stability, sparse).tolil(), D1_indices, D2_indices)
+            K11, K12, K21, K22 = Analysis._partition(self, self.Ke(combo_name, log, check_stability, sparse).tocsr(), D1_indices, D2_indices)
         else:
-            K11, K12, K21, K22 = Analysis._partition(self, self.K(combo_name, log, check_stability, sparse), D1_indices, D2_indices)
+            K11, K12, K21, K22 = Analysis._partition(self, self.Ke(combo_name, log, check_stability, sparse), D1_indices, D2_indices)
 
         # Identify which load combinations have the tags the user has given
         combo_list = Analysis._identify_combos(self, combo_tags)
 
-        # Step through each load combination
-        for combo in combo_list:
+        # Factorize K11 once for all load combinations (major optimization)
+        # LU factorization is O(n³), back-substitution is O(n²)
+        # By factorizing once, we avoid repeating the expensive O(n³) operation
+        K11_factored = None
+        K12_csr = None
+        if K11.shape != (0, 0):
+            try:
+                if sparse == True:
+                    # Sparse LU factorization - factorize once, solve many times
+                    K11_factored = splu(K11.tocsc())
+                    K12_csr = K12.tocsr()
+                else:
+                    # Dense LU factorization
+                    from scipy.linalg import lu_factor
+                    K11_factored = lu_factor(K11)
+            except Exception as e:
+                # Diagnose the root cause of the singular matrix
+                from Pynite.Diagnostics import ModelDiagnostics
+
+                diagnostics = ModelDiagnostics(self)
+                report = diagnostics.run_full_diagnosis()
+                diagnostic_text = report.format(verbose=True)
+                concise_text = report.format(verbose=False)
+
+                if log:
+                    print('')
+                    print('=' * 60)
+                    print('ANALYSIS FAILED - Singular Stiffness Matrix')
+                    print('=' * 60)
+                    print('')
+                    print('The stiffness matrix could not be factored, which means the')
+                    print('structure has one or more rigid body modes (it can move freely).')
+                    print('')
+                    print(diagnostic_text)
+
+                raise Analysis.AnalysisError(
+                    'The stiffness matrix is singular (structure is unstable)',
+                    diagnostic_text,
+                    concise_text,
+                    report.to_dict_list()
+                ) from e
+
+        # Auto-detect parallel processing capability
+        # Use threads if running on free-threaded Python (no GIL) with 4+ combos
+        # Only from the main thread: a caller already running analyses on its own threads (one model
+        # per thread) gets nothing from a second pool per model. Each per-model pool adds threads, and
+        # numpy's small-array allocations don't scale across threads, so nesting measured 2-7x slower
+        # than solving the combos sequentially. On its own, a model gains 6-27% from the pool.
+        use_parallel = (is_free_threaded() and len(combo_list) >= 4
+                        and threading.current_thread() is threading.main_thread()
+                        and (not sparse or superlu_solve_is_thread_safe()))
+
+        if use_parallel:
+            # Parallel execution using ThreadPoolExecutor (free-threaded Python only)
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            num_workers = get_optimal_worker_count(len(combo_list))
 
             if log:
+                print(f'- Using parallel processing with {num_workers} workers')
                 print('')
-                print('- Analyzing load combination ' + combo.name)
 
-            # Get the partitioned global fixed end reaction vector
-            FER1, FER2 = Analysis._partition(self, self.FER(combo.name), D1_indices, D2_indices)
+            with ThreadPoolExecutor(max_workers=num_workers) as executor:
+                future_to_combo = {
+                    executor.submit(
+                        FEModel3D._solve_combo_linear_worker,
+                        self, combo, K11, K11_factored, K12, K12_csr, D2,
+                        D1_indices, D2_indices, sparse, check_stability
+                    ): combo
+                    for combo in combo_list
+                }
 
-            # Get the partitioned global nodal force vector
-            P1, P2 = Analysis._partition(self, self.P(combo.name), D1_indices, D2_indices)
+                for future in as_completed(future_to_combo):
+                    combo = future_to_combo[future]
+                    try:
+                        result_combo, D1 = future.result()
+                        if log:
+                            print(f'- Completed load combination {result_combo.name}')
+                        Analysis._store_displacements(self, D1, D2, D1_indices, D2_indices, result_combo)
+                    except Exception as e:
+                        self._handle_solve_error(e, combo.name, log)
+        else:
+            # Sequential execution - call worker directly without thread pool
+            for combo in combo_list:
+                if log:
+                    print('')
+                    print(f'- Analyzing load combination {combo.name}')
 
-            # Calculate the global displacement vector
-            if log:
-                print('- Calculating global displacement vector')
-            if K11.shape == (0, 0):
-                # All displacements are known, so D1 is an empty vector
-                D1 = []
-            else:
                 try:
-                    # Calculate the unknown displacements D1
-                    if sparse == True:
-                        # The partitioned stiffness matrix is in `lil` format, which is great
-                        # for memory, but slow for mathematical operations. The stiffness
-                        # matrix will be converted to `csr` format for mathematical operations.
-                        # The `@` operator performs matrix multiplication on sparse matrices.
-                        D1 = spsolve(K11.tocsr(), np.subtract(np.subtract(P1, FER1), K12.tocsr() @ D2))
-                        D1 = D1.reshape(len(D1), 1)
-                    else:
-                        D1 = solve(K11, np.subtract(np.subtract(P1, FER1), np.matmul(K12, D2)))
-                except:
-                    # Return out of the method if 'K' is singular and provide an error message
-                    raise Exception('The stiffness matrix is singular, which implies rigid body motion. The structure is unstable. Aborting analysis.')
-
-            # Store the calculated displacements to the model and the nodes in the model
-            Analysis._store_displacements(self, D1, D2, D1_indices, D2_indices, combo)
+                    result_combo, D1 = FEModel3D._solve_combo_linear_worker(
+                        self, combo, K11, K11_factored, K12, K12_csr, D2,
+                        D1_indices, D2_indices, sparse, check_stability
+                    )
+                    Analysis._store_displacements(self, D1, D2, D1_indices, D2_indices, result_combo)
+                except Exception as e:
+                    self._handle_solve_error(e, combo.name, log)
 
         # Calculate reactions
         Analysis._calc_reactions(self, log, combo_tags)
@@ -2304,7 +2588,7 @@ class FEModel3D():
 
         # Import `scipy` features if the sparse solver is being used
         if sparse == True:
-            from scipy.sparse.linalg import spsolve
+            from scipy.sparse.linalg import spsolve  # noqa: F401
 
         # Prepare the model for analysis
         Analysis._prepare_model(self)
@@ -2315,8 +2599,8 @@ class FEModel3D():
         # Get the auxiliary list used to determine how the matrices will be partitioned
         D1_indices, D2_indices, D2 = Analysis._partition_D(self)
 
-        # Calculate the incremental enforced displacement vector
-        Delta_D2 = D2/num_steps
+        # Retain the incremental enforced displacement vector for future use.
+        Delta_D2 = D2/num_steps  # noqa: F841
 
         # Step through each load combination
         for combo in combo_list:
@@ -2328,81 +2612,13 @@ class FEModel3D():
             # Get the partitioned total global fixed end reaction vector
             FER1, FER2 = Analysis._partition(self, self.FER(combo.name), D1_indices, D2_indices)
 
-            # Calculate the incremental global fixed end reaction vector
-            Delta_FER1 = FER1/num_steps
-
             # Get the partitioned total global nodal force vector
             P1, P2 = Analysis._partition(self, self.P(combo.name), D1_indices, D2_indices)
 
-            # Calculate the incremental global nodal force vector
-            Delta_P1 = P1/num_steps
-
-            # Apply the load incrementally
-            load_step = 1
-            while load_step <= num_steps:
-
-                # Keep track of the number of iterations in this load step
-                iter_count = 1
-                convergence = False
-                divergence = False
-
-                # Iterate until convergence or divergence occurs
-                while convergence == False and divergence == False:
-
-                    # Check for tension/compression-only divergence
-                    if iter_count > max_iter:
-                        divergence = True
-                        raise Exception('Model diverged during tension/compression-only analysis')
-
-                    # Report which load step we are on
-                    if log:
-                        print(f'- Analyzing load step #{str(load_step)}')
-
-                    # Get the partitioned global stiffness matrix K11, K12, K21, K22
-                    if sparse == True:
-                        K11, K12, K21, K22 = Analysis._partition(self, self.K(combo.name, log, check_stability, sparse).tolil(), D1_indices, D2_indices)
-                    else:
-                        K11, K12, K21, K22 = Analysis._partition(self, self.K(combo.name, log, check_stability, sparse), D1_indices, D2_indices)
-
-                    if K11.shape == (0, 0):
-                        # All displacements are known, so Delta_D1 is an empty vector
-                        Delta_D1 = []
-                    else:
-                        try:
-                            # Calculate the unknown displacements Delta_D1
-                            if sparse == True:
-                                # The partitioned stiffness matrix is in `lil` format, which is great for memory, but slow for mathematical operations. The stiffness matrix will be converted to `csr` format for mathematical operations. The `@` operator performs matrix multiplication on sparse matrices.
-                                Delta_D1 = spsolve(K11.tocsr(), np.subtract(np.subtract(Delta_P1, Delta_FER1), K12.tocsr() @ Delta_D2))
-                                Delta_D1 = Delta_D1.reshape(len(Delta_D1), 1)
-                            else:
-                                Delta_D1 = solve(K11, np.subtract(np.subtract(Delta_P1, Delta_FER1), np.matmul(K12, Delta_D2)))
-                        except:
-                            # Return out of the method if 'K' is singular and provide an error message
-                            raise Exception('The stiffness matrix is singular, which implies rigid body motion. The structure is unstable. Aborting analysis.')
-
-                    # Store or sum the calculated displacements to the model and the nodes in the model
-                    if load_step == 1:
-                        Analysis._store_displacements(self, Delta_D1, Delta_D2, D1_indices, D2_indices, combo)
-                    else:
-                        Analysis._sum_displacements(self, Delta_D1, Delta_D2, D1_indices, D2_indices, combo)
-
-                    # Check for tension/compression-only convergence at this load step
-                    convergence = Analysis._check_TC_convergence(self, combo.name, log=log, spring_tolerance=spring_tolerance, member_tolerance=member_tolerance)
-
-                    if convergence == False:
-
-                        if log:
-                            print(f'- Undoing load step #{load_step} due to failed convergence.')
-
-                        # Undo the latest analysis step to prepare for re-analysis of the load step
-                        Analysis._sum_displacements(self, -Delta_D1, -Delta_D2, D1_indices, D2_indices, combo)
-
-                    else:
-                        # Move on to the next load step
-                        load_step += 1
-
-                    # Keep track of the number of tension/compression only iterations
-                    iter_count += 1
+            # Run the shared first-order solution path for this load combination
+            Analysis._first_order(self, combo.name, P1, FER1, D1_indices, D2_indices, D2,
+                                  log, sparse, check_stability, max_iter,
+                                  spring_tolerance, member_tolerance, num_steps)
 
         # Calculate reactions
         Analysis._calc_reactions(self, log, combo_tags)
@@ -2415,9 +2631,6 @@ class FEModel3D():
         # Check statics if requested
         if check_statics == True:
             Analysis._check_statics(self, combo_tags)
-
-        # Flag the model as solved
-        self.solution = 'Nonlinear TC'
 
     def analyze_PDelta(self, log=False, check_stability=True, max_iter=30, sparse=True, combo_tags=None):
         """Performs second order (P-Delta) analysis. This type of analysis is appropriate for most models using beams, columns and braces. Second order analysis is usually required by material specific codes. The analysis is iterative and takes longer to solve. Models with slender members and/or members with combined bending and axial loads will generally have more significant P-Delta effects. P-Delta effects in plates/quads are not considered.
@@ -2441,7 +2654,7 @@ class FEModel3D():
 
         # Import `scipy` features if the sparse solver is being used
         if sparse == True:
-            from scipy.sparse.linalg import spsolve
+            from scipy.sparse.linalg import spsolve  # noqa: F401
 
         # Prepare the model for analysis
         Analysis._prepare_model(self)
@@ -2514,16 +2727,16 @@ class FEModel3D():
             print('- Assembling global stiffness matrix')
 
         # Assemble and partition the global stiffness matrix
-        K_global = self.K(mass_combo_name, log, check_stability, sparse=True).tolil()
+        Ke_global = self.Ke(mass_combo_name, log, check_stability, sparse=True).tocsr()
 
         # Partition to remove supported DOFs
-        K11, K12, K21, K22 = Analysis._partition(self, K_global, D1_indices, D2_indices)
+        K11, K12, K21, K22 = Analysis._partition(self, Ke_global, D1_indices, D2_indices)
 
         if log:
             print('- Assembling global mass matrix')
 
         # Assemble and partition the global mass matrix
-        M_global = self.M(mass_combo_name, mass_direction, gravity, log, sparse=True).tolil()
+        M_global = self.M(mass_combo_name, mass_direction, gravity, log, sparse=True).tocsr()
 
         # Partition to remove supported DOFs
         M11, M12, M21, M22 = Analysis._partition(self, M_global, D1_indices, D2_indices)
@@ -2576,7 +2789,193 @@ class FEModel3D():
                 print(f'  Mode {i + 1}: {freq:.3f} Hz')
             print('- Modal analysis complete')
 
-    def _not_ready_yet_analyze_pushover(self, log=False, check_stability=True, push_combo='Push', max_iter=30, tol=0.01, sparse=True, combo_tags=None):
+# %%
+    # Pushover results/query methods live with the pushover solver for locality.
+    def get_pushover_trace(self, combo_name, trace_name):
+        """Returns the recorded history for a named pushover trace."""
+
+        return self._pushover_traces[combo_name][trace_name]
+
+    def plot_pushover_trace(self, trace_name, combo_name=None, combo_names=None, ax=None, filepath=None, dpi=150):
+        """Plots and saves a pushover trace by accepted step number for one load combo or an envelope."""
+
+        import matplotlib.pyplot as plt
+
+        if combo_name is None and combo_names is None:
+            raise ValueError('Either combo_name or combo_names must be specified for pushover trace plotting.')
+
+        if combo_name is not None and combo_names is not None:
+            raise ValueError('Specify either combo_name or combo_names, but not both.')
+
+        created_axes = ax is None
+
+        if ax is None:
+            fig, ax = plt.subplots()
+        else:
+            fig = ax.figure
+
+        if combo_name is not None:
+            trace = self.get_pushover_trace(combo_name, trace_name)
+            steps = list(range(1, len(trace) + 1))
+
+            ax.plot(steps, trace, linewidth=2, label=combo_name)
+            title = f'{trace_name} - {combo_name}'
+            default_name = f'{trace_name}_{combo_name}_pushover_trace.png'
+
+        else:
+            combo_names = list(combo_names)
+            if not combo_names:
+                raise ValueError('combo_names must contain at least one load combination name.')
+
+            max_steps = max(len(self.get_pushover_trace(name, trace_name)) for name in combo_names)
+            steps = []
+            lower = []
+            upper = []
+
+            for step_index in range(max_steps):
+                values = []
+
+                for name in combo_names:
+                    trace = self.get_pushover_trace(name, trace_name)
+                    if step_index < len(trace):
+                        values.append(trace[step_index])
+
+                if values:
+                    steps.append(step_index + 1)
+                    lower.append(min(values))
+                    upper.append(max(values))
+
+            ax.plot(steps, lower, linewidth=1.5, linestyle='--', label='Envelope min')
+            ax.plot(steps, upper, linewidth=1.5, label='Envelope max')
+            ax.fill_between(steps, lower, upper, alpha=0.2)
+            title = f'{trace_name} envelope'
+            default_name = f'{trace_name}_pushover_trace_envelope.png'
+
+        ax.set_xlabel('Step Number')
+        ax.set_ylabel(trace_name)
+        ax.set_title(title)
+        ax.grid(True, alpha=0.3)
+        ax.legend()
+
+        if filepath is None:
+            save_path = Path.cwd()/default_name
+        else:
+            save_path = Path(filepath)
+
+        save_path = save_path.resolve()
+        fig.tight_layout()
+        fig.savefig(save_path, dpi=dpi)
+
+        if created_axes:
+            plt.show()
+
+        return fig, ax, save_path
+
+    def analyze_pushover(self, log=False, check_stability=True, push_combo='Push', max_iter=30, tol=0.01, sparse=True, combo_tags=None, control_node=None, control_direction='DX', control_limit=None, traces=None, P_Delta=False, mechanism_tol=1e-3):
+        """Performs a pushover analysis with optional second-order P-Delta effects.
+
+        Each primary load combination is first applied in full (the "preload"). The pushover load
+        combination is then added to it in increments, using the plastic hinge method of
+        `Matrix Structural Analysis, 2nd Edition` (McGuire, Gallagher & Ziemian), Chapters 10 and
+        12. Plastic hinges form at member ends when their force point reaches the section's yield
+        surface (`Section.Phi`).
+
+        The pushover combination's load factor sets the size of each increment. For example,
+        ``{'Push': 0.01}`` applies the pushover loads in 100 increments of 1%. The analysis of a
+        load combination ends when the full pushover load has been applied, when the control node
+        reaches its displacement limit, or when the structure collapses (a plastic mechanism forms
+        or a stability limit point is reached). Collapse is not an error. It is recorded in the
+        pushover state, see `pushover_results`.
+
+        By default, the initial preload state is established using first-order analysis and the
+        incremental pushover steps omit the geometric stiffness matrix. Set ``P_Delta=True`` to
+        opt into second-order behavior for both the preload and the subsequent pushover steps.
+
+        Example::
+
+            # Gravity loads are applied in full first, then the lateral load is pushed in 1% steps
+            model.add_load_combo('Gravity', {'D': 1.0, 'L': 0.5})
+            model.add_load_combo('Push', {'Lateral': 0.01})
+            model.analyze_pushover(push_combo='Push')
+
+            results = model.pushover_results('Gravity')
+            print(results['status'], results['load_factor'])
+
+        Plastic hinges can only form at member ends, so add intermediate nodes along members
+        wherever a hinge could form (for example, under a concentrated load). Intermediate nodes
+        along columns also let P-Delta capture member curvature (P-little-delta) effects.
+
+        :param log: Prints updates to the console if set to True. Default is False.
+        :type log: bool, optional
+        :param check_stability: Checks the stiffness matrix for unstable degrees of freedom when
+                                set to True. Defaults to True.
+        :type check_stability: bool, optional
+        :param push_combo: The load combination containing the pushover increment. Defaults to 'Push'.
+        :type push_combo: str, optional
+        :param max_iter: The maximum number of iterations permitted for the preload solver and
+                 the maximum number of retries permitted for each pushover load step.
+                 Defaults to 30.
+        :type max_iter: int, optional
+        :param tol: Convergence tolerance for tension/compression-only checks. Defaults to 0.01.
+        :type tol: float, optional
+        :param sparse: Indicates whether the sparse solver should be used. Defaults to True.
+        :type sparse: bool, optional
+        :param combo_tags: Tags used to select which primary load combinations to run.
+        :type combo_tags: list[str] | None, optional
+        :param control_node: Optional node used to stop the pushover once a target displacement is reached.
+        :type control_node: str | None, optional
+        :param control_direction: Degree of freedom to monitor at the control node.
+        :type control_direction: str, optional
+        :param control_limit: Optional displacement/rotation limit at the control node.
+        :type control_limit: float | None, optional
+        :param traces: Optional dictionary of trace names mapped to callables that accept combo_name.
+        :type traces: dict | None, optional
+        :param P_Delta: Set to True to include geometric stiffness and second-order effects during
+                pushover analysis. Defaults to False.
+        :type P_Delta: bool, optional
+        :param mechanism_tol: The structure is considered to have collapsed when its tangent
+                              stiffness along the pushover load pattern falls below this fraction
+                              of its initial value. Defaults to 0.001.
+        :type mechanism_tol: float, optional
+        """
+
+        if control_limit is not None and control_node is None:
+            raise ValueError('A control node must be specified when a pushover control limit is provided.')
+
+        if control_direction.upper() not in ('DX', 'DY', 'DZ', 'RX', 'RY', 'RZ'):
+            raise ValueError("Pushover control direction must be one of 'DX', 'DY', 'DZ', 'RX', 'RY', or 'RZ'.")
+
+        if max_iter < 1:
+            raise ValueError('max_iter must be at least 1 for pushover analysis.')
+
+        if control_node is not None and control_node not in self.nodes:
+            raise ValueError(f"Control node '{control_node}' was not found in the model.")
+
+        if push_combo not in self.load_combos:
+            raise ValueError(f"Pushover load combination '{push_combo}' was not found in the model.")
+
+        # The pushover combination's factor defines the size of each increment. All of its load
+        # cases must share that factor, or the pushover pattern would be ambiguous.
+        push_factors = list(self.load_combos[push_combo].factors.values())
+        if not push_factors:
+            raise ValueError(f"Pushover load combination '{push_combo}' has no load cases.")
+        load_step = push_factors[0]
+        if load_step <= 0 or any(not isclose(factor, load_step) for factor in push_factors):
+            raise ValueError(
+                f"All load factors in pushover load combination '{push_combo}' must be equal and "
+                f"positive. The factor sets the size of each pushover increment (e.g. 0.01 applies "
+                f"the pushover loads in 100 steps). Got {self.load_combos[push_combo].factors}."
+            )
+
+        if traces is not None:
+            if not isinstance(traces, dict):
+                raise ValueError('Pushover traces must be provided as a dictionary of trace names to callables.')
+
+            for trace_name, trace in traces.items():
+                if not callable(trace):
+                    raise ValueError(
+                        f"Pushover trace '{trace_name}' is not callable. Wrap expressions in a lambda or function that accepts combo_name."
+                    )
 
         if log:
             print('+---------------------+')
@@ -2589,7 +2988,9 @@ class FEModel3D():
         # Get the auxiliary list used to determine how the matrices will be partitioned
         D1_indices, D2_indices, D2 = Analysis._partition_D(self)
 
-        # Identify and tag the primary load combinations the pushover load will be added to
+        # Identify and tag the primary load combinations the pushover load will be added to.
+        # Every load combination other than the pushover combination is a "primary" combination:
+        # it is applied in full first, and then the pushover loads are added on top of it.
         for combo in self.load_combos.values():
 
             # No need to tag the pushover combo
@@ -2602,92 +3003,849 @@ class FEModel3D():
                     combo.combo_tags.append('primary')
 
         # Identify which load combinations have the tags the user has given
-        # TODO: Remove the pushover combo istelf from `combo_list`
         combo_list = Analysis._identify_combos(self, combo_tags)
         combo_list = [combo for combo in combo_list if combo.name != push_combo]
 
-        # Step through each load combination
-        for combo in combo_list:
+        # Initialize per-combo pushover result state.
+        self._pushover_state = {}
+        self._pushover_traces = {}
+        self._pushover_P_Delta = P_Delta
+        self._pushover_k0 = {}
 
-            # Skip the pushover combo
-            if combo.name == push_combo:
-                continue
+        # Get the partitioned global fixed end reaction and nodal force vectors for one pushover
+        # increment. The pushover combo factor already defines the increment size.
+        FER1_push, FER2_push = Analysis._partition(self, self.FER(push_combo), D1_indices, D2_indices)
+        P1_push, P2_push = Analysis._partition(self, self.P(push_combo), D1_indices, D2_indices)
 
-            if log:
-                print('')
-                print('- Analyzing load combination ' + combo.name)
+        # A second-order pushover moves the nodes as the structure deforms (see
+        # `Analysis._update_pushover_geometry`). Save the user's node coordinates so every load
+        # combination starts from the undeformed shape, and so the model is left exactly as the
+        # user built it.
+        original_coords = {name: (node.X, node.Y, node.Z) for name, node in self.nodes.items()}
 
-            # Reset nonlinear material member end forces to zero
-            for phys_member in self.members.values():
-                for sub_member in phys_member.sub_members.values():
-                    sub_member._fxi, sub_member._myi, sub_member._mzi = 0, 0, 0
-                    sub_member._fxj, sub_member._myj, sub_member._mzj = 0, 0, 0
+        def restore_coords():
+            """Moves every node back to the position the user gave it."""
+            for name, (X, Y, Z) in original_coords.items():
+                node = self.nodes[name]
+                node.X, node.Y, node.Z = X, Y, Z
 
-            # Get the partitioned global fixed end reaction vector for the load combination
-            FER1, FER2 = Analysis._partition(self, self.FER(combo.name), D1_indices, D2_indices)
+        # Step through each load combination. The `try`/`finally` restores the node coordinates
+        # even if the analysis stops with an error.
+        try:
+            for combo in combo_list:
 
-            # Get the partitioned global nodal force vector for the load combination
-            P1, P2 = Analysis._partition(self, self.P(combo.name), D1_indices, D2_indices)
+                # Start each load combination from the undeformed shape
+                restore_coords()
 
-            # Run an elastic P-Delta analysis for the load combination (w/o pushover loads)
-            # This will be used to preload the member with non-pushover loads prior to pushover anlaysis
-            Analysis._PDelta(self, combo.name, P1, FER1, D1_indices, D2_indices, D2, False, sparse, check_stability, 30)
-
-            # The previous step flagged the solution as a P-Delta solution, but we need to indicate that this is actually a Pushover solution so that the calls to Member3D.f() are excecuted considering nonlinear behavior
-            self.solution = 'Pushover'
-
-            # Get the partitioned global fixed end reaction vector for a pushover load increment
-            FER1_push, FER2_push = Analysis._partition(self, self.FER(push_combo), D1_indices, D2_indices)
-
-            # Get the partitioned global nodal force vector for a pushover load increment
-            P1_push, P2_push = Analysis._partition(self, self.P(push_combo), D1_indices, D2_indices)
-
-            # Get the pushover load step and initialize the load factor
-            load_step = list(self.load_combos[push_combo].factors.values())[0]  # TODO: This line can probably live outside the loop
-            load_factor = load_step
-            step_num = 1
-
-            # Apply the pushover load in steps, summing deformations as we go, until the full pushover load has been analyzed
-            while round(load_factor, 8) <= 1.0:
-
-                # Inform the user which pushover load step we're on
                 if log:
-                    print('- Beginning pushover load step #' + str(step_num))
-                    print(f'- Load_factor = {load_factor}')
+                    print('')
+                    print('- Analyzing load combination ' + combo.name)
 
-                # Run the next pushover load step
-                Analysis._pushover_step(self, combo.name, push_combo, step_num, P1_push, FER1_push, D1_indices, D2_indices, D2, log, sparse, check_stability)
+                # Member end forces will be summed across multiple load steps. Clear any results left
+                # for this load combination by a previous analysis (results for other load
+                # combinations are kept).
+                for sub_member in Analysis._sub_members(self):
+                    sub_member.f_nonlin.pop(combo.name, None)
+                    sub_member.df_nonlin.pop(combo.name, None)
+                    sub_member.i_reversal = False
+                    sub_member.j_reversal = False
 
-                # Update nonlinear material member end forces for each member
-                for phys_member in self.members.values():
+                # Get the partitioned global fixed end reaction vector for the load combination
+                FER1, FER2 = Analysis._partition(self, self.FER(combo.name), D1_indices, D2_indices)
 
-                    for member in phys_member.sub_members.values():
+                # Get the partitioned global nodal force vector for the load combination
+                P1, P2 = Analysis._partition(self, self.P(combo.name), D1_indices, D2_indices)
 
-                        # Calculate the local member end force vector (once)
-                        f = member.f(combo.name, push_combo, step_num)
+                # Preload the primary load combination before any pushover increments are applied.
+                # By default, pushover uses the first-order analysis path. Set `P_Delta=True` to opt
+                # into a second-order preload state.
+                if log:
+                    print('- Preloading the primary combination using ' + ('P-Delta' if P_Delta else 'first-order') + ' analysis')
 
-                        # Store the end forces in the member
-                        member._fxi = f[0, 0]
-                        member._myi = f[4, 0]
-                        member._mzi = f[5, 0]
-                        member._fxj = f[6, 0]
-                        member._myj = f[10, 0]
-                        member._mzj = f[11, 0]
+                if P_Delta:
+                    Analysis._PDelta(self, combo.name, P1, FER1, D1_indices, D2_indices, D2, False, sparse, check_stability, max_iter)
+                else:
+                    Analysis._first_order(self, combo.name, P1, FER1, D1_indices, D2_indices, D2, False, sparse, check_stability, max_iter)
 
-                # Move on to the next load step
-                step_num += 1
-                load_factor += load_step
+                # Seed the nonlinear end-force history with the elastic preload state from the
+                # primary load combination before any pushover increments are applied. The preload is
+                # an ordinary elastic analysis, so its member forces come straight from the
+                # displacements. From here on, each pushover step's force changes are added to these.
+                for sub_member in Analysis._sub_members(self):
+                    sub_member.f_nonlin[combo.name] = sub_member.f(combo.name).reshape(12)
 
-        # Calculate reactions for every primary load combination
-        Analysis._calc_reactions(self, log, combo_tags=['primary'])
+                # The preload analysis flagged the solution as a first-order or P-Delta solution, but we
+                # need to indicate that this is actually a Pushover solution so that the calls to
+                # Member3D.f() or Member3D._fer_unc() going forward are executed considering nonlinear
+                # behavior
+                self.solution = 'Pushover'
+
+                # Plastic hinge method assumptions are violated if the preload alone exceeds the
+                # sections' yield surfaces
+                preload_hinges = Analysis._plastic_hinges(self, combo.name)
+                if preload_hinges:
+                    warnings.warn(
+                        f"The preload from load combination '{combo.name}' yields "
+                        f"{len(preload_hinges)} member end(s) before any pushover load is applied "
+                        f"({', '.join(f'{name} {end}-end' for name, end in sorted(preload_hinges))}). "
+                        "They will be treated as plastic hinges from the start of the pushover."
+                    )
+
+                self._pushover_traces[combo.name] = {
+                    trace_name: [] for trace_name in (traces or {})
+                }
+
+                # Initialize the pushover state for this load combination, which will be updated at
+                # each load step and can be queried for results during or after the pushover analysis.
+                self._pushover_state[combo.name] = {
+                    'push_combo': push_combo,
+                    'P_Delta': P_Delta,
+                    'status': 'running',
+                    'step_num': 0,          # Number of pushover increments started
+                    'push_steps': 0.0,      # Number of pushover increments applied, including any partial increment
+                    'load_factor': 0.0,     # Fraction of the pushover loads applied
+                    'control_node': control_node,
+                    'control_direction': control_direction.upper(),
+                    'control_limit': control_limit,
+                    'control_displacement': None,
+                    'hinge_events': [],     # Plastic hinges forming and unloading, in order
+                    'stiffness_ratio': 1.0,
+                    'message': None,
+                }
+                state = self._pushover_state[combo.name]
+                hinges = preload_hinges
+
+                def record_progress(step_num, cumulative_fraction):
+                    """Updates the pushover state for the load applied so far, and logs hinge events."""
+
+                    nonlocal hinges
+
+                    push_steps = (step_num - 1) + cumulative_fraction
+                    state.update({
+                        'step_num': step_num,
+                        'push_steps': push_steps,
+                        'load_factor': push_steps*load_step,
+                    })
+
+                    new_hinges = Analysis._plastic_hinges(self, combo.name)
+
+                    # Find hinge events by comparing the hinges that exist after this step with those
+                    # that existed before it. A hinge that appears only in the new set formed during
+                    # this step. A hinge that appears only in the old set unloaded during this step,
+                    # meaning its force point moved back inside the yield surface.
+                    for name, end in sorted(new_hinges - hinges):
+                        state['hinge_events'].append({'member': name, 'end': end, 'event': 'formed', 'load_factor': state['load_factor']})
+                    for name, end in sorted(hinges - new_hinges):
+                        state['hinge_events'].append({'member': name, 'end': end, 'event': 'unloaded', 'load_factor': state['load_factor']})
+                        if log: print(f'- Plastic hinge at member {name} {end}-end unloaded at load factor {state["load_factor"]:.4f}')
+                    for name, end in sorted(new_hinges - hinges):
+                        if log: print(f'- Plastic hinge formed at member {name} {end}-end at load factor {state["load_factor"]:.4f}')
+                    hinges = new_hinges
+
+                def record_traces():
+                    """Evaluates the user's traces for the current state of the structure.
+
+                    In a second-order analysis the nodes are at their deformed positions while the
+                    analysis runs. Traces are evaluated on the user's original geometry instead,
+                    the same geometry used for results after the analysis, so a trace can't fail
+                    or change just because the members have moved slightly (for example, by asking
+                    for a moment at a member's full original length).
+                    """
+                    if traces is not None:
+                        deformed_coords = {name: (node.X, node.Y, node.Z) for name, node in self.nodes.items()}
+                        restore_coords()
+                        try:
+                            for trace_name, trace in traces.items():
+                                try:
+                                    self._pushover_traces[combo.name][trace_name].append(trace(combo.name))
+                                except Exception as exc:
+                                    raise RuntimeError(
+                                        f"Error evaluating pushover trace '{trace_name}' for load combination '{combo.name}'."
+                                    ) from exc
+                        finally:
+                            # Put the nodes back in their deformed positions so the analysis can continue
+                            for name, (X, Y, Z) in deformed_coords.items():
+                                node = self.nodes[name]
+                                node.X, node.Y, node.Z = X, Y, Z
+
+                step_num = 1
+
+                # Apply the pushover load in steps, summing deformations as we go, until the full pushover load has been analyzed
+                while round(state['load_factor'], 8) < 1.0:
+
+                    # Inform the user which pushover load step we're on
+                    if log:
+                        print('- Beginning pushover load step #' + str(step_num))
+                        print(f"- Load_factor = {state['load_factor']}")
+
+                    cumulative_fraction = 0.0
+                    try:
+                        # One pushover increment may be applied in several sub-steps. Whenever a hinge
+                        # forms partway through, the solver stops at the point where it forms and
+                        # returns the fraction of the attempted load it applied. `cumulative_fraction`
+                        # tracks how much of the increment has been applied so far, and each sub-step
+                        # tries to apply whatever remains.
+                        while True:
+
+                            # Run the next pushover load step on the part of the increment not yet applied
+                            # Note: The validity of the pushover step is checked and handled within the _pushover_step method
+                            remaining = 1 - cumulative_fraction
+                            accepted_fraction = Analysis._pushover_step(self, combo.name, push_combo, step_num, remaining*P1_push, remaining*FER1_push, remaining*FER2_push, D1_indices, D2_indices, D2, log, sparse, check_stability, tol, P_Delta, max_iter, mechanism_tol, remaining)
+
+                            # Determine how much of the load step has been applied so far
+                            cumulative_fraction += remaining*accepted_fraction
+                            record_progress(step_num, cumulative_fraction)
+
+                            # Loop until a full load increment has been successfully applied
+                            if round(cumulative_fraction, 4) == 1.0:
+                                break
+
+                    except Analysis.PushoverLimitReached as limit:
+
+                        # The structure can resist no further load. This is the collapse load sought
+                        # by the pushover, so record it and stop analyzing this load combination.
+                        state.update({
+                            'status': limit.kind,
+                            'stiffness_ratio': limit.stiffness_ratio,
+                            'message': (
+                                f"Stopped pushover for load combination '{combo.name}' at load factor "
+                                f"{state['load_factor']:.4f} because {limit}."
+                            ),
+                        })
+                        if log:
+                            print(f"- {state['message']}")
+                        # If part of this increment was applied before collapse was detected, record
+                        # the traces for that final state so they end at the collapse load
+                        if cumulative_fraction > 0:
+                            record_traces()
+                        break
+
+                    control_displacement = None
+                    if control_node is not None:
+                        node = self.nodes[control_node]
+                        control_displacement = float(getattr(node, control_direction.upper())[combo.name])
+                    state['control_displacement'] = control_displacement
+
+                    record_traces()
+
+                    if control_limit is not None and control_displacement is not None and abs(control_displacement) >= abs(control_limit):
+                        state.update({
+                            'status': 'target_displacement_reached',
+                            'message': (
+                                f"Stopped pushover at step {step_num} for load combination '{combo.name}' "
+                                f"because {control_direction.upper()} at node '{control_node}' reached "
+                                f"{control_displacement:.6g}, exceeding the specified limit of {control_limit:.6g}."
+                            ),
+                        })
+
+                        if log:
+                            print(f"- {state['message']}")
+
+                        break
+
+                    # Move on to the next pushover increment.
+                    step_num += 1
+
+                if state['status'] == 'running':
+                    state.update({
+                        'status': 'completed',
+                        'message': 'Full pushover load applied.',
+                    })
+
+        finally:
+            restore_coords()
+
+        # Calculate reactions for the load combinations that were analyzed
+        Analysis._calc_reactions(self, log, combo_tags=combo_tags if combo_tags is not None else ['primary'])
 
         if log:
             print('')
             print('- Analysis complete')
             print('')
 
-        # Flag the model as solved
-        self.solution = 'Pushover'
+    def pushover_results(self, combo_name):
+        """Returns a summary of the pushover analysis of a load combination.
+
+        The returned dictionary includes:
+
+        * ``'status'``: ``'completed'`` (the full pushover load was applied),
+          ``'target_displacement_reached'``, ``'mechanism'`` (plastic hinges formed a collapse
+          mechanism), ``'limit_point'`` (a second-order stability limit was reached), or
+          ``'unstable'`` (the stiffness matrix became singular).
+        * ``'load_factor'``: the fraction of the pushover loads that was applied. For a structure
+          that collapsed, this is its collapse load factor.
+        * ``'hinge_events'``: plastic hinges forming and unloading, in order, each with the load
+          factor at which it happened.
+        * ``'message'``: a description of why the analysis stopped.
+
+        :param combo_name: The primary load combination to get results for.
+        :type combo_name: str
+        :rtype: dict
+        """
+
+        return self._pushover_state[combo_name]
+
+# %%
+    def get_all_member_forces(
+        self,
+        combo_names: list[str] | None = None,
+        member_names: list[str] | None = None,
+        n_points: int = 20,
+        include_shear: bool = True,
+        include_moment: bool = True,
+        include_axial: bool = True,
+        include_torque: bool = True
+    ) -> dict[str, dict[str, NDArray[float64]]]:
+        """
+        Extract internal forces for multiple members using batched matrix operations.
+
+        This method groups members by section properties and batches matrix
+        multiplications across members, providing significant speedup for models
+        with many similar members (e.g., wall studs).
+
+        Parameters
+        ----------
+        combo_names : List[str] | None, optional
+            List of load combination names to extract. If None, uses all combos.
+        member_names : List[str] | None, optional
+            List of member names to extract. If None, uses all members.
+        n_points : int, optional
+            Number of points along each member (default: 20).
+        include_shear : bool, optional
+            Include shear forces in output (default: True).
+        include_moment : bool, optional
+            Include bending moments in output (default: True).
+        include_axial : bool, optional
+            Include axial forces in output (default: True).
+        include_torque : bool, optional
+            Include torsion in output (default: True).
+
+        Returns
+        -------
+        Dict[str, Dict[str, NDArray[float64]]]
+            Nested dictionary: {member_name: {'x': array, 'Fx': array, ...}}
+            Each inner dict has keys:
+            - 'x': position array of shape (n_points,)
+            - 'Fx': axial force, shape (n_combos, n_points)
+            - 'Fy': shear y, shape (n_combos, n_points)
+            - 'Fz': shear z, shape (n_combos, n_points)
+            - 'Mx': torque, shape (n_combos, n_points)
+            - 'My': moment y, shape (n_combos, n_points)
+            - 'Mz': moment z, shape (n_combos, n_points)
+            - 'dx': axial deflection, shape (n_combos, n_points)
+            - 'dy': deflection y, shape (n_combos, n_points)
+            - 'dz': deflection z, shape (n_combos, n_points)
+
+        Examples
+        --------
+        >>> model.analyze()
+        >>> forces = model.get_all_member_forces(['1.2D+1.6L'], n_points=20)
+        >>> stud_moment = forces['Stud_1']['Mz']  # shape: (1, 20)
+
+        Notes
+        -----
+        For wall-type structures with many identical studs, this method batches
+        matrix operations across members sharing the same section properties,
+        providing 2-4x speedup over sequential per-member extraction.
+        """
+        from collections import defaultdict
+        from numpy import empty, zeros, linspace, einsum
+
+        # Default to all combos and all members
+        if combo_names is None:
+            combo_names = list(self.load_combos.keys())
+        if member_names is None:
+            member_names = list(self.members.keys())
+
+        n_combos = len(combo_names)
+        results: dict[str, dict[str, NDArray[float64]]] = {}
+
+        # Check if we can use fast path (linear analysis, simple members)
+        use_fast_path = (self.solution != 'P-Delta' and self.solution != 'Pushover')
+
+        # Group members by (material, section, length, i_node, j_node direction)
+        # Members in same group share k matrix and can batch T @ D
+        section_groups: dict[tuple[Any, ...], list[Any]] = defaultdict(list)
+
+        for name in member_names:
+            member = self.members[name]
+
+            # Check if member can use fast path
+            if not use_fast_path or not member._can_use_fast_path():
+                # Fall back to per-member extraction for complex members
+                results[name] = member.get_all_forces_array(combo_names, n_points)
+                continue
+
+            # Group key: section properties that determine k matrix
+            # Round length to handle floating point comparison
+            L_rounded = round(member.L(), 6)
+            mat_name = member.material.name
+            sec_name = member.section.name
+
+            # Include direction vector to group members with same orientation
+            # This allows batching the T matrix multiplication
+            dx = member.j_node.X - member.i_node.X
+            dy = member.j_node.Y - member.i_node.Y
+            dz = member.j_node.Z - member.i_node.Z
+            # Normalize and round to handle floating point
+            L = member.L()
+            if L > 0:
+                dir_key = (round(dx/L, 6), round(dy/L, 6), round(dz/L, 6), round(member.rotation, 6))
+            else:
+                dir_key = (0, 0, 0, 0)
+
+            # Include end releases - they affect the condensed stiffness matrix
+            # Releases is a list of bools for each DOF
+            releases_key = tuple(member.Releases)
+
+            # Include tension/compression flags - they affect active state per combo
+            tc_key = (member.tension_only, member.comp_only)
+
+            key = (mat_name, sec_name, L_rounded, dir_key, releases_key, tc_key)
+            section_groups[key].append(member)
+
+        # Pre-build combo factor matrix for vectorized load accumulation
+        # This eliminates nested Python loops when computing load totals
+        # First, collect all unique load case names used in any combo
+        all_cases = set()
+        for combo_name in combo_names:
+            all_cases.update(self.load_combos[combo_name].factors.keys())
+        case_list = sorted(all_cases)  # Consistent ordering
+        case_to_idx = {case: i for i, case in enumerate(case_list)}
+        n_cases = len(case_list)
+
+        # Build combo_matrix: shape (n_cases, n_combos)
+        # combo_matrix[case_idx, combo_idx] = factor for that load case in that combo
+        combo_matrix = zeros((n_cases, n_combos))
+        for c_idx, combo_name in enumerate(combo_names):
+            factors = self.load_combos[combo_name].factors
+            for case, factor in factors.items():
+                combo_matrix[case_to_idx[case], c_idx] = factor
+
+        # Cache for x-coordinates per (L, n_points) to avoid repeated linspace calls
+        x_cache: dict[tuple, tuple] = {}
+
+        # Process each group with batched operations
+        for group_key, group_members in section_groups.items():
+            n_members = len(group_members)
+
+            if n_members == 1:
+                # Single member - use standard extraction
+                member = group_members[0]
+                results[member.name] = member.get_all_forces_array(combo_names, n_points)
+                continue
+
+            # Get shared matrices from first member (all members in group have same k, T)
+            ref_member = group_members[0]
+            k = ref_member.k()  # 12x12 stiffness matrix
+            T = ref_member.T()  # 12x12 transformation matrix
+            L = ref_member.L()
+
+            # Get or create cached x-coordinates for this (L, n_points)
+            x_key = (round(L, 6), n_points)
+            if x_key not in x_cache:
+                x = linspace(0, L, n_points)
+                x2 = x * x
+                x3 = x2 * x
+                x_cache[x_key] = (x, x2, x3)
+            x, x2, x3 = x_cache[x_key]
+            inv_2L = 1.0 / (2.0 * L)
+            inv_6L = 1.0 / (6.0 * L)
+
+            # Build batched global displacement array: (12, n_members, n_combos)
+            D_batch = empty((12, n_members, n_combos))
+
+            for m_idx, member in enumerate(group_members):
+                i_node = member.i_node
+                j_node = member.j_node
+                is_active = member.active
+
+                for c_idx, combo_name in enumerate(combo_names):
+                    active = is_active.get(combo_name, True)
+                    D_batch[0, m_idx, c_idx] = i_node.DX[combo_name] if active else 0.0
+                    D_batch[1, m_idx, c_idx] = i_node.DY[combo_name]
+                    D_batch[2, m_idx, c_idx] = i_node.DZ[combo_name]
+                    D_batch[3, m_idx, c_idx] = i_node.RX[combo_name]
+                    D_batch[4, m_idx, c_idx] = i_node.RY[combo_name]
+                    D_batch[5, m_idx, c_idx] = i_node.RZ[combo_name]
+                    D_batch[6, m_idx, c_idx] = j_node.DX[combo_name] if active else 0.0
+                    D_batch[7, m_idx, c_idx] = j_node.DY[combo_name]
+                    D_batch[8, m_idx, c_idx] = j_node.DZ[combo_name]
+                    D_batch[9, m_idx, c_idx] = j_node.RX[combo_name]
+                    D_batch[10, m_idx, c_idx] = j_node.RY[combo_name]
+                    D_batch[11, m_idx, c_idx] = j_node.RZ[combo_name]
+
+            # Batched transformation: d = T @ D for all members and combos
+            # T: (12, 12), D_batch: (12, n_members, n_combos)
+            # Result d_batch: (12, n_members, n_combos)
+            d_batch = einsum('ij,jmc->imc', T, D_batch)
+
+            # Batched force computation: f = k @ d for all members and combos
+            # k: (12, 12), d_batch: (12, n_members, n_combos)
+            # Result f_batch: (12, n_members, n_combos)
+            f_batch = einsum('ij,jmc->imc', k, d_batch)
+
+            # Add fer values directly to f_batch (avoids allocating separate fer_batch array)
+            # member.fer() is already cached, so this is efficient
+            for m_idx, member in enumerate(group_members):
+                for c_idx, combo_name in enumerate(combo_names):
+                    f_batch[:, m_idx, c_idx] += member.fer(combo_name).flatten()
+
+            # Pre-compute T_rot for global direction loads (shared across group)
+            T_rot = T[:3, :3]
+
+            for m_idx, member in enumerate(group_members):
+                # Extract end forces for this member: shape (12, n_combos)
+                f_member = f_batch[:, m_idx, :]
+
+                # End forces: P1 (axial), V1y/V1z (shear), M1y/M1z (moment), T1 (torque)
+                P1_all = f_member[0, :]  # shape (n_combos,)
+                V1y_all = f_member[1, :]  # Shear in local y direction
+                V1z_all = f_member[2, :]  # Shear in local z direction
+                T1_all = f_member[3, :]   # Torque
+                M1y_all = f_member[4, :]  # Moment about local y axis
+                M1z_all = f_member[5, :]  # Moment about local z axis
+
+                # Check for distributed loads
+                dist_loads = member.DistLoads
+                has_dist_loads = len(dist_loads) > 0
+
+                # Initialize result dict with x-coordinates
+                # Use x.copy() to prevent aliasing bugs if downstream code mutates the array
+                member_results: dict[str, NDArray[float64]] = {'x': x.copy()}
+
+                # Pre-allocate force arrays
+                shear_y: NDArray[float64] = empty((n_combos, n_points))
+                shear_z: NDArray[float64] = empty((n_combos, n_points))
+                moment_z: NDArray[float64] = empty((n_combos, n_points))
+                moment_y: NDArray[float64] = empty((n_combos, n_points))
+                axial_arr: NDArray[float64] = empty((n_combos, n_points))
+                torque_arr: NDArray[float64] = empty((n_combos, n_points))
+
+                if has_dist_loads:
+                    # Build load vectors for vectorized combo factor multiplication
+                    # Each vector has shape (n_cases,) and we multiply by combo_matrix
+                    # w = load in y direction, wz = load in z direction, p = axial load
+                    w1_vec = zeros(n_cases)
+                    w2_vec = zeros(n_cases)
+                    wz1_vec = zeros(n_cases)
+                    wz2_vec = zeros(n_cases)
+                    p1_vec = zeros(n_cases)
+                    p2_vec = zeros(n_cases)
+
+                    for dist_load in dist_loads:
+                        case = dist_load[5]
+                        direction = dist_load[0]
+                        w1_raw = dist_load[1]
+                        w2_raw = dist_load[2]
+
+                        if case not in case_to_idx:
+                            continue  # Load case not used in any requested combo
+
+                        case_idx = case_to_idx[case]
+                        if direction == 'Fy':
+                            w1_vec[case_idx] += w1_raw
+                            w2_vec[case_idx] += w2_raw
+                        elif direction == 'Fz':
+                            wz1_vec[case_idx] += w1_raw
+                            wz2_vec[case_idx] += w2_raw
+                        elif direction == 'Fx':
+                            p1_vec[case_idx] += w1_raw
+                            p2_vec[case_idx] += w2_raw
+                        elif direction in ('FX', 'FY', 'FZ'):
+                            from numpy import array
+                            FX = 1 if direction == 'FX' else 0
+                            FY = 1 if direction == 'FY' else 0
+                            FZ = 1 if direction == 'FZ' else 0
+                            f1_local = T_rot @ array([FX * w1_raw, FY * w1_raw, FZ * w1_raw])
+                            f2_local = T_rot @ array([FX * w2_raw, FY * w2_raw, FZ * w2_raw])
+                            p1_vec[case_idx] += f1_local[0]
+                            p2_vec[case_idx] += f2_local[0]
+                            w1_vec[case_idx] += f1_local[1]
+                            w2_vec[case_idx] += f2_local[1]
+                            wz1_vec[case_idx] += f1_local[2]
+                            wz2_vec[case_idx] += f2_local[2]
+
+                    # Vectorized combo factor multiplication: totals = load_vec @ combo_matrix
+                    # Result shape: (n_combos,) - one total per combo
+                    w1_totals = w1_vec @ combo_matrix
+                    w2_totals = w2_vec @ combo_matrix
+                    wz1_totals = wz1_vec @ combo_matrix
+                    wz2_totals = wz2_vec @ combo_matrix
+                    p1_totals = p1_vec @ combo_matrix
+                    p2_totals = p2_vec @ combo_matrix
+
+                    dw = w2_totals - w1_totals
+                    dwz = wz2_totals - wz1_totals
+                    dp = p2_totals - p1_totals
+
+                    shear_y = V1y_all[:, None] + w1_totals[:, None] * x + dw[:, None] * x2 * inv_2L
+                    shear_z = V1z_all[:, None] + wz1_totals[:, None] * x + dwz[:, None] * x2 * inv_2L
+                    moment_z = M1z_all[:, None] - V1y_all[:, None] * x - w1_totals[:, None] * x2 * 0.5 - dw[:, None] * x3 * inv_6L
+                    moment_y = M1y_all[:, None] + V1z_all[:, None] * x + wz1_totals[:, None] * x2 * 0.5 + dwz[:, None] * x3 * inv_6L
+                    axial_arr = P1_all[:, None] + p1_totals[:, None] * x + dp[:, None] * inv_2L * x2
+                else:
+                    # No distributed loads
+                    shear_y[:] = V1y_all[:, None]
+                    shear_z[:] = V1z_all[:, None]
+                    moment_z = M1z_all[:, None] - V1y_all[:, None] * x
+                    moment_y = M1y_all[:, None] + V1z_all[:, None] * x
+                    axial_arr[:] = P1_all[:, None]
+
+                # Torque is constant
+                torque_arr[:] = T1_all[:, None]
+
+                # Zero out forces for inactive members (tension/compression-only)
+                is_active = member.active
+                for c_idx, combo_name in enumerate(combo_names):
+                    if not is_active.get(combo_name, True):
+                        shear_y[c_idx, :] = 0.0
+                        shear_z[c_idx, :] = 0.0
+                        moment_z[c_idx, :] = 0.0
+                        moment_y[c_idx, :] = 0.0
+                        axial_arr[c_idx, :] = 0.0
+                        torque_arr[c_idx, :] = 0.0
+
+                # Build result dict with all force types
+                member_results['Fx'] = axial_arr
+                member_results['Fy'] = shear_y
+                member_results['Fz'] = shear_z
+                member_results['Mx'] = torque_arr
+                member_results['My'] = moment_y
+                member_results['Mz'] = moment_z
+
+                # For deflections in the batched path, fall back to per-member extraction
+                # since deflection computation requires segment integration
+                full_results = member.get_all_forces_array(combo_names, n_points)
+                member_results['dx'] = full_results['dx']
+                member_results['dy'] = full_results['dy']
+                member_results['dz'] = full_results['dz']
+
+                results[member.name] = member_results
+
+        return results
+
+    def get_all_member_forces_array(
+        self,
+        combo_names: list[str] | None = None,
+        member_names: list[str] | None = None,
+        n_points: int = 20
+    ) -> dict[str, list[str] | NDArray[float64]]:
+        """
+        Extract internal forces for all members as stacked 3D arrays.
+
+        Returns contiguous arrays suitable for vectorized downstream operations
+        like finding max forces across all members.
+
+        Parameters
+        ----------
+        combo_names : List[str] | None, optional
+            List of load combination names. If None, uses all combos.
+        member_names : List[str] | None, optional
+            List of member names. If None, uses all members.
+        n_points : int, optional
+            Number of points along each member (default: 20).
+
+        Returns
+        -------
+        Dict[str, Union[List[str], NDArray[float64]]]
+            Dictionary with keys:
+            - 'member_names': List[str] of member names (for indexing)
+            - 'combo_names': List[str] of combo names (for indexing)
+            - 'x': array of shape (n_members, n_points) - positions along each member
+            - 'Fx': array of shape (n_members, n_combos, n_points) - axial force
+            - 'Fy': array of shape (n_members, n_combos, n_points) - shear y
+            - 'Fz': array of shape (n_members, n_combos, n_points) - shear z
+            - 'Mx': array of shape (n_members, n_combos, n_points) - torque
+            - 'My': array of shape (n_members, n_combos, n_points) - moment y
+            - 'Mz': array of shape (n_members, n_combos, n_points) - moment z
+            - 'dx': array of shape (n_members, n_combos, n_points) - axial deflection
+            - 'dy': array of shape (n_members, n_combos, n_points) - deflection y
+            - 'dz': array of shape (n_members, n_combos, n_points) - deflection z
+
+        Examples
+        --------
+        >>> model.analyze()
+        >>> forces = model.get_all_member_forces_array(n_points=20)
+        >>> # Get max moment across all members and combos
+        >>> max_moment = np.max(np.abs(forces['Mz']))
+        >>> # Get forces for specific member by index
+        >>> idx = forces['member_names'].index('Stud_5')
+        >>> stud5_shear = forces['Fy'][idx, :, :]
+
+        Notes
+        -----
+        This method uses the optimized per-member extraction and stacks results
+        into contiguous arrays for efficient downstream processing.
+        """
+        from numpy import empty
+
+        # Default to all combos and all members
+        if combo_names is None:
+            combo_names = list(self.load_combos.keys())
+        if member_names is None:
+            member_names = list(self.members.keys())
+
+        n_members = len(member_names)
+        n_combos = len(combo_names)
+
+        # Get per-member results
+        forces_dict = self.get_all_member_forces(combo_names, member_names, n_points)
+
+        # Pre-allocate output arrays
+        x_all = empty((n_members, n_points))
+        Fx_all = empty((n_members, n_combos, n_points))
+        Fy_all = empty((n_members, n_combos, n_points))
+        Fz_all = empty((n_members, n_combos, n_points))
+        Mx_all = empty((n_members, n_combos, n_points))
+        My_all = empty((n_members, n_combos, n_points))
+        Mz_all = empty((n_members, n_combos, n_points))
+        dx_all = empty((n_members, n_combos, n_points))
+        dy_all = empty((n_members, n_combos, n_points))
+        dz_all = empty((n_members, n_combos, n_points))
+
+        # Stack results into contiguous arrays
+        for i, member_name in enumerate(member_names):
+            forces = forces_dict[member_name]
+            x_all[i, :] = forces['x']
+            Fx_all[i, :, :] = forces['Fx']
+            Fy_all[i, :, :] = forces['Fy']
+            Fz_all[i, :, :] = forces['Fz']
+            Mx_all[i, :, :] = forces['Mx']
+            My_all[i, :, :] = forces['My']
+            Mz_all[i, :, :] = forces['Mz']
+            dx_all[i, :, :] = forces['dx']
+            dy_all[i, :, :] = forces['dy']
+            dz_all[i, :, :] = forces['dz']
+
+        return {
+            'member_names': member_names,
+            'combo_names': combo_names,
+            'x': x_all,
+            'Fx': Fx_all,
+            'Fy': Fy_all,
+            'Fz': Fz_all,
+            'Mx': Mx_all,
+            'My': My_all,
+            'Mz': Mz_all,
+            'dx': dx_all,
+            'dy': dy_all,
+            'dz': dz_all,
+        }
+
+    def diagnose(self, verbose: bool = True, include_info: bool = False) -> DiagnosticReport:
+        """
+        Run comprehensive diagnostics on the model to identify potential issues.
+
+        This method checks for common modeling problems that could prevent
+        successful analysis or cause unexpected results. It's recommended to
+        run this before attempting analysis on a new or modified model.
+
+        Parameters
+        ----------
+        verbose : bool, optional
+            If True, includes detailed descriptions and suggestions for each
+            issue found (default: True).
+        include_info : bool, optional
+            If True, includes informational messages in addition to errors
+            and warnings (default: False).
+
+        Returns
+        -------
+        DiagnosticReport
+            A report object containing all findings. The report can be printed
+            or accessed programmatically.
+
+        Examples
+        --------
+        >>> model = FEModel3D()
+        >>> # ... build model ...
+        >>> report = model.diagnose()
+        >>> print(report.format())
+
+        >>> # Check if model is ready for analysis
+        >>> if not report.has_errors:
+        ...     model.analyze()
+        ... else:
+        ...     print("Fix errors before analyzing")
+        """
+        from Pynite.Diagnostics import ModelDiagnostics
+
+        diagnostics = ModelDiagnostics(self)
+        report = diagnostics.run_full_diagnosis()
+
+        # Print the report
+        print(report.format(verbose=verbose, include_info=include_info))
+
+        return report
+
+    def check_connectivity(self) -> str:
+        """
+        Get a summary of the model's structural connectivity.
+
+        This method analyzes how nodes are connected through structural
+        elements and identifies any disconnected components or floating nodes.
+
+        Returns
+        -------
+        str
+            A formatted string describing the connectivity of the model.
+
+        Examples
+        --------
+        >>> model = FEModel3D()
+        >>> # ... build model ...
+        >>> print(model.check_connectivity())
+        Connectivity Summary:
+          - 1 connected component(s)
+            Component 1: 10 nodes (with supports)
+        """
+        from Pynite.Diagnostics import get_connectivity_summary
+
+        summary = get_connectivity_summary(self)
+        print(summary)
+        return summary
+
+    def connectivity_graph(self, format: str = 'text') -> str:
+        """
+        Generate a graph representation of the model's node-member connectivity.
+
+        This method produces a visual/textual representation showing which nodes
+        connect to which elements, useful for debugging connectivity issues.
+
+        Parameters
+        ----------
+        format : str, optional
+            Output format (default: 'text'):
+            - 'text': Readable adjacency list with node markers
+            - 'dot': Graphviz DOT format for visualization
+
+        Returns
+        -------
+        str
+            Graph representation in the specified format.
+
+        Examples
+        --------
+        >>> model = FEModel3D()
+        >>> # ... build model ...
+        >>> print(model.connectivity_graph())
+
+        >>> # Export to Graphviz for visualization:
+        >>> with open('model.dot', 'w') as f:
+        ...     f.write(model.connectivity_graph(format='dot'))
+        >>> # Then run: dot -Tpng model.dot -o model.png
+        """
+        from Pynite.Diagnostics import get_connectivity_graph
+
+        graph = get_connectivity_graph(self, format=format)
+        if format == 'text':
+            print(graph)
+        return graph
+
+    def K(self, combo_name='Combo 1', log=False, check_stability=True, sparse=True):
+        """Apex: backward-compatible alias for :meth:`Ke` (upstream renamed ``K`` to ``Ke``)."""
+        return self.Ke(combo_name, log, check_stability, sparse)
 
     def unique_name(self, dictionary, prefix):
         """Returns the next available unique name for a dictionary of objects.
@@ -2716,48 +3874,54 @@ class FEModel3D():
         Renames all the nodes and elements in the model.
         """
 
+        # Rebuild from snapshots so new names cannot overwrite existing objects.
         # Rename each node in the model
         temp = self.nodes.copy()
+        self.nodes.clear()
         id = 1
         for old_key in temp.keys():
             new_key = 'N' + str(id)
-            self.nodes[new_key] = self.nodes.pop(old_key)
+            self.nodes[new_key] = temp[old_key]
             self.nodes[new_key].name = new_key
             id += 1
 
         # Rename each spring in the model
         temp = self.springs.copy()
+        self.springs.clear()
         id = 1
         for old_key in temp.keys():
             new_key = 'S' + str(id)
-            self.springs[new_key] = self.springs.pop(old_key)
+            self.springs[new_key] = temp[old_key]
             self.springs[new_key].name = new_key
             id += 1
 
         # Rename each member in the model
         temp = self.members.copy()
+        self.members.clear()
         id = 1
         for old_key in temp.keys():
             new_key = 'M' + str(id)
-            self.members[new_key] = self.members.pop(old_key)
+            self.members[new_key] = temp[old_key]
             self.members[new_key].name = new_key
             id += 1
 
         # Rename each plate in the model
         temp = self.plates.copy()
+        self.plates.clear()
         id = 1
         for old_key in temp.keys():
             new_key = 'P' + str(id)
-            self.plates[new_key] = self.plates.pop(old_key)
+            self.plates[new_key] = temp[old_key]
             self.plates[new_key].name = new_key
             id += 1
 
         # Rename each quad in the model
         temp = self.quads.copy()
+        self.quads.clear()
         id = 1
         for old_key in temp.keys():
             new_key = 'Q' + str(id)
-            self.quads[new_key] = self.quads.pop(old_key)
+            self.quads[new_key] = temp[old_key]
             self.quads[new_key].name = new_key
             id += 1
 

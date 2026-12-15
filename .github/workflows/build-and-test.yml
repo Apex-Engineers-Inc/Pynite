@@ -1,6 +1,3 @@
-# This workflow will install Python dependencies, run tests and lint with a variety of Python versions
-# For more information see: https://help.github.com/actions/language-and-framework-guides/using-python-with-github-actions
-
 name: build & test
 
 on:
@@ -15,46 +12,68 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.12', '3.13']
+        python-version: ['3.11', '3.13', '3.14', '3.15']
+        sync-args: ['--extra all']
+        include:
+          # Free-threaded builds. `pyvista[all]` pulls in `pyvista-validation`, which ships only a
+          # limited-API wheel (unusable on free-threaded Python), so these jobs install the core
+          # package without the rendering extras, skip the rendering tests, and force the GIL off.
+          - python-version: '3.14t'
+            sync-args: ''
+            test-env: PYTHON_GIL=0
+            pytest-args: >-
+              --ignore=Testing/test_Visualization.py --ignore=Testing/test_vtkwriter.py
+              --deselect Testing/test_member_rotation.py::test_beam_rotation
+              --deselect 'Testing/test_plates&quads.py::test_circular_hopper'
+              --deselect Testing/test_shear_wall.py::test_quad_shear_wall
+          - python-version: '3.15t'
+            sync-args: ''
+            test-env: PYTHON_GIL=0
+            pytest-args: >-
+              --ignore=Testing/test_Visualization.py --ignore=Testing/test_vtkwriter.py
+              --deselect Testing/test_member_rotation.py::test_beam_rotation
+              --deselect 'Testing/test_plates&quads.py::test_circular_hopper'
+              --deselect Testing/test_shear_wall.py::test_quad_shear_wall
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v7
 
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v4
+    - name: Install uv and set up Python ${{ matrix.python-version }}
+      uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
       with:
         python-version: ${{ matrix.python-version }}
+        version: "0.12.1"
+        enable-cache: true
 
-    - name: Install dependencies
+    - name: Install the project
+      # Dependencies first, with `--no-build`: each must come from a prebuilt wheel on every
+      # interpreter above. Then the project itself, which is always built from source.
       run: |
-        python -m pip install --upgrade pip
-        python -m pip install flake8 pytest
-        python -m pip install vtk
-        python -m pip install matplotlib
-        python -m pip install coverage
-        python -m pip install .
-        if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+        uv sync --locked --no-build --no-install-project ${{ matrix.sync-args }} --all-groups
+        uv sync --locked ${{ matrix.sync-args }} --all-groups
 
     - name: Lint with flake8
       run: |
         # stop the build if there are Python syntax errors or undefined names
-        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        uv run --locked flake8 . --exclude=.venv --count --select=E9,F63,F7,F82 --show-source --statistics
         # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
-        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+        uv run --locked flake8 . --exclude=.venv --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
     - name: Test with pytest
       run: |
-        xvfb-run -a coverage run --source=Pynite -m pytest
+        ${{ matrix.test-env }} xvfb-run -a uv run --locked coverage run --source=Pynite -m pytest ${{ matrix.pytest-args }}
 
     - name: Convert coverage to XML
       run: |
-        coverage xml -o .coverage.xml
+        uv run --locked coverage xml -o .coverage.xml
+
+    - name: Build distributions
+      run: uv build --no-sources
 
     - name: Upload coverage to Codecov
-      uses: codecov/codecov-action@v2
+      uses: codecov/codecov-action@v7
       with:
         file: .coverage.xml
         flags: unittests
         name: codecov-coverage
         token: ${{ secrets.CODECOV_TOKEN }}
-

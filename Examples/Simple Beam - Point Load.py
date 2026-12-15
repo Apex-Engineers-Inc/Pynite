@@ -5,7 +5,6 @@
 from Pynite import FEModel3D
 
 # Import 'Visualization' for rendering the model
-from Pynite import Visualization
 
 # Create a new finite element model
 simple_beam = FEModel3D()
@@ -46,7 +45,6 @@ simple_beam.analyze(check_statics=True)
 # Render the model
 from Pynite.Visualization import Renderer
 renderer = Renderer(simple_beam)
-renderer.annotation_size = 10
 renderer.deformed_shape = True
 renderer.deformed_scale = 30
 renderer.render_loads = True

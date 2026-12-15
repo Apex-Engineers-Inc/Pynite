@@ -1,18 +1,17 @@
 from __future__ import annotations # Allows more recent type hints features
-from typing import Dict, List, Literal, Tuple, TYPE_CHECKING
+from typing import Literal, TYPE_CHECKING
 from Pynite.Member3D import Member3D
 
 if TYPE_CHECKING:
 
     from Pynite.Node3D import Node3D
     from Pynite.FEModel3D import FEModel3D
-    import numpy.typing as npt
     from numpy import float64
     from numpy.typing import NDArray
 
-from numpy import array, dot, linspace, hstack, empty
+from numpy import array, linspace, hstack, empty, maximum, minimum
 from numpy.linalg import norm
-from math import isclose, acos
+from math import isclose, atan2
 
 class PhysMember(Member3D):
     """
@@ -29,7 +28,10 @@ class PhysMember(Member3D):
                  tension_only: bool = False, comp_only: bool = False) -> None:
 
         super().__init__(model, name, i_node, j_node, material_name, section_name, rotation, tension_only, comp_only)
-        self.sub_members: Dict[str, Member3D] = {}
+        self.sub_members: dict[str, Member3D] = {}
+
+    def __repr__(self) -> str:
+        return f"PhysMember(name={self.name!r}, i_node={self.i_node.name!r}, j_node={self.j_node.name!r})"
 
     def descritize(self) -> None:
         """
@@ -40,7 +42,7 @@ class PhysMember(Member3D):
         self.sub_members = {}
 
         # Start a new list of nodes along the member
-        int_nodes: List[Tuple[Node3D, float]] = []
+        int_nodes: list[tuple[Node3D, float]] = []
 
         # Create a vector from the i-node to the j-node
         Xi, Yi, Zi = self.i_node.X, self.i_node.Y, self.i_node.Z
@@ -58,13 +60,15 @@ class PhysMember(Member3D):
         int_nodes.append((self.i_node, 0.0))
         int_nodes.append((self.j_node, L))
 
-        # Absolute/per-length tolerance for colinearity (consistent with previous strictness)
-        # Using a small multiple of length maintains scale-invariance like the prior approach.
-        tol = 1e-12 * (1.0 + L)
+        # Apex: a node is on the member when the angle between i->node and i->j is within
+        # 1e-3 rad (~0.057 deg). Upstream uses a ~1e-12 perpendicular-distance test, which
+        # misses nodes a few round-off units off the line in inch/foot models; Apex Member
+        # Designer relies on this looser tolerance (matches its node-merge tolerance).
+        angle_tol = 1e-3
 
-        # Fast axis-aligned bounding box (AABB) prefilter to cull distant nodes quickly
-        # Use a slightly larger tolerance than `tol` to avoid false negatives near corners
-        bb_tol = 1e-9 * (1.0 + L)
+        # Fast axis-aligned bounding box (AABB) prefilter to cull distant nodes quickly.
+        # Must be at least as wide as the largest perpendicular offset `angle_tol` accepts.
+        bb_tol = L * angle_tol + 1e-9 * (1.0 + L)
         xmin = min(Xi, Xj) - bb_tol
         xmax = max(Xi, Xj) + bb_tol
         ymin = min(Yi, Yj) - bb_tol
@@ -94,9 +98,7 @@ class PhysMember(Member3D):
 
             # Parametric location along the member (projection onto axis)
             t = dx * u[0] + dy * u[1] + dz * u[2]
-
-            # Quickly reject nodes outside the i-j segment
-            if t <= 0.0 or t >= L:
+            if t <= 0.0:
                 continue
 
             # Perpendicular distance from the member line
@@ -105,9 +107,14 @@ class PhysMember(Member3D):
             pz = dz - t * u[2]
             d_perp = (px**2 + py**2 + pz**2) ** 0.5
 
-            # Consider node on member if perpendicular distance is negligible
-            if d_perp <= tol:
-                int_nodes.append((node, t))
+            # Distance from the i-node; the node must lie short of the j-node
+            dist = (t**2 + d_perp**2) ** 0.5
+            if dist >= L:
+                continue
+
+            # Colinear within the angular tolerance
+            if atan2(d_perp, t) <= angle_tol:
+                int_nodes.append((node, dist))
 
         # Create a list of sorted intermediate nodes by distance from the i-node
         int_nodes = sorted(int_nodes, key=lambda x: x[1])
@@ -215,9 +222,9 @@ class PhysMember(Member3D):
         member, x_mod = self.find_member(x)
         return member.shear(Direction, x_mod, combo_name)
 
-    def max_shear(self, Direction: Literal['Fy', 'Fz'], combo_name: str = 'Combo 1') -> float:
+    def max_shear(self, Direction: Literal['Fy', 'Fz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
-        Returns the maximum shear in the member for the given direction
+        Returns the maximum shear in the member for the given direction.
 
         Parameters
         ----------
@@ -225,20 +232,41 @@ class PhysMember(Member3D):
             The direction in which to find the maximum shear. Must be one of the following:
                 'Fy' = Shear acting on the local y-axis
                 'Fz' = Shear acting on the local z-axis
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum shear value.
+            If a list of tags is provided, returns a tuple of the maximum shear
+            value and the name of the governing load combination.
         """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
 
         Vmax = None
-        for member in self.sub_members.values():
-            V = member.max_shear(Direction, combo_name)
-            if Vmax is None or V > Vmax:
-                Vmax = V
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                V = member.max_shear(Direction, name)
+                if Vmax is None or V > Vmax:
+                    Vmax = V
+                    governing_combo = name
+
+        if Vmax is None:
+            Vmax = 0
+        if isinstance(combo_tags, list):
+            return (Vmax, governing_combo)
         return Vmax
 
-    def min_shear(self, Direction: Literal['Fy', 'Fz'], combo_name: str = 'Combo 1') -> float:
+    def min_shear(self, Direction: Literal['Fy', 'Fz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
-        Returns the minimum shear in the member for the given direction
+        Returns the minimum shear in the member for the given direction.
 
         Parameters
         ----------
@@ -246,20 +274,42 @@ class PhysMember(Member3D):
             The direction in which to find the minimum shear. Must be one of the following:
                 'Fy' = Shear acting on the local y-axis
                 'Fz' = Shear acting on the local z-axis
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum shear value.
+            If a list of tags is provided, returns a tuple of the minimum shear
+            value and the name of the governing load combination.
         """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
 
         Vmin = None
-        for member in self.sub_members.values():
-            V = member.min_shear(Direction, combo_name)
-            if Vmin is None or V < Vmin:
-                Vmin = V
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                V = member.min_shear(Direction, name)
+                if Vmin is None or V < Vmin:
+                    Vmin = V
+                    governing_combo = name
+
+        if Vmin is None:
+            Vmin = 0
+        if isinstance(combo_tags, list):
+            return (Vmin, governing_combo)
         return Vmin
 
-    def plot_shear(self, Direction: Literal['Fy', 'Fz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_shear(self, Direction: Literal['Fy', 'Fz'], combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                   figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the shear diagram for the member
+        Plots the shear diagram for the member.
 
         Parameters
         ----------
@@ -267,10 +317,14 @@ class PhysMember(Member3D):
             The direction in which to plot the shear force. Must be one of the following:
                 'Fy' = Shear in the local y-axis.
                 'Fz' = Shear in the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
 
         # Import 'pyplot' if not already done
@@ -278,19 +332,34 @@ class PhysMember(Member3D):
             from matplotlib import pyplot as plt
             PhysMember.__plt = plt
 
-        fig, ax = PhysMember.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = PhysMember.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        # Generate the shear diagram
-        V_array = self.shear_array(Direction, n_points, combo_name)
-        x = V_array[0]
-        V = V_array[1]
+        if len(combo_names) == 1:
+            x, V = self.shear_array(Direction, n_points, combo_names[0])
+            ax.plot(x, V)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, V = self.shear_array(Direction, n_points, name)
+                env_max = V if env_max is None else maximum(env_max, V)
+                env_min = V if env_min is None else minimum(env_min, V)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        PhysMember.__plt.plot(x, V)
-        PhysMember.__plt.ylabel('Shear')
-        PhysMember.__plt.xlabel('Location')
-        PhysMember.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel(f'Shear ({Direction})')
+        ax.set_xlabel('Location')
         PhysMember.__plt.show()
 
     def shear_array(self, Direction: Literal['Fy', 'Fz'], n_points: int, combo_name='Combo 1', x_array=None) -> NDArray[float64]:
@@ -387,63 +456,109 @@ class PhysMember(Member3D):
         member, x_mod = self.find_member(x)
         return member.moment(Direction, x_mod, combo_name)
 
-    def max_moment(self, Direction: Literal['My', 'Mz'], combo_name: str = 'Combo 1') -> float:
+    def max_moment(self, Direction: Literal['My', 'Mz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum moment in the member for the given direction.
-        
+
         Parameters
         ----------
         Direction : string
             The direction in which to find the maximum moment. Must be one of the following:
                 'My' = Moment about the local y-axis.
                 'Mz' = Moment about the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum moment value.
+            If a list of tags is provided, returns a tuple of the maximum moment
+            value and the name of the governing load combination.
         """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
 
         Mmax = None
-        for member in self.sub_members.values():
-            M = member.max_moment(Direction, combo_name)
-            if Mmax is None or M > Mmax:
-                Mmax = M
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                M = member.max_moment(Direction, name)
+                if Mmax is None or M > Mmax:
+                    Mmax = M
+                    governing_combo = name
+
+        if Mmax is None:
+            Mmax = 0
+        if isinstance(combo_tags, list):
+            return (Mmax, governing_combo)
         return Mmax
 
-    def min_moment(self, Direction: Literal['My', 'Mz'], combo_name: str = 'Combo 1') -> float:
+    def min_moment(self, Direction: Literal['My', 'Mz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
-        Returns the minimum moment in the member for the given direction
-        
+        Returns the minimum moment in the member for the given direction.
+
         Parameters
         ----------
         Direction : string
             The direction in which to find the minimum moment. Must be one of the following:
                 'My' = Moment about the local y-axis.
                 'Mz' = Moment about the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum moment value.
+            If a list of tags is provided, returns a tuple of the minimum moment
+            value and the name of the governing load combination.
         """
-        
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
+
         Mmin = None
-        for member in self.sub_members.values():
-            M = member.min_moment(Direction, combo_name)
-            if Mmin is None or M < Mmin:
-                Mmin = M
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                M = member.min_moment(Direction, name)
+                if Mmin is None or M < Mmin:
+                    Mmin = M
+                    governing_combo = name
+
+        if Mmin is None:
+            Mmin = 0
+        if isinstance(combo_tags, list):
+            return (Mmin, governing_combo)
         return Mmin
 
-    def plot_moment(self, Direction: Literal['My', 'Mz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_moment(self, Direction: Literal['My', 'Mz'], combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                    figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the moment diagram for the member
+        Plots the moment diagram for the member.
 
         Parameters
         ----------
-
         Direction : string
             The direction in which to plot the moment. Must be one of the following:
                 'My' = Moment about the local y-axis.
-                'Mz' = moment about the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+                'Mz' = Moment about the local z-axis.
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
 
         # Import 'pyplot' if not already done
@@ -451,19 +566,34 @@ class PhysMember(Member3D):
             from matplotlib import pyplot as plt
             PhysMember.__plt = plt
 
-        fig, ax = PhysMember.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = PhysMember.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        # Generate the moment diagram
-        M_array = self.moment_array(Direction, n_points, combo_name)
-        x = M_array[0]
-        M = M_array[1]
+        if len(combo_names) == 1:
+            x, M = self.moment_array(Direction, n_points, combo_names[0])
+            ax.plot(x, M)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, M = self.moment_array(Direction, n_points, name)
+                env_max = M if env_max is None else maximum(env_max, M)
+                env_min = M if env_min is None else minimum(env_min, M)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        PhysMember.__plt.plot(x, M)
-        PhysMember.__plt.ylabel('Moment')
-        PhysMember.__plt.xlabel('Location')
-        PhysMember.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel(f'Moment ({Direction})')
+        ax.set_xlabel('Location')
         PhysMember.__plt.show()
 
     def moment_array(self, Direction: Literal['My', 'Mz'], n_points: int, combo_name='Combo 1', x_array=None) -> NDArray[float64]:
@@ -519,9 +649,11 @@ class PhysMember(Member3D):
 
             x_subm_array = x_array[filter] - x_o
 
-            # Check if P-Delta analysis was run
+            # Check if second-order effects should be included in sampled moments
             if self.model.solution == 'P-Delta':
                 PDelta = True
+            elif self.model.solution == 'Pushover':
+                PDelta = getattr(self.model, '_pushover_P_Delta', False)
             else:
                 PDelta = False
 
@@ -563,42 +695,97 @@ class PhysMember(Member3D):
         member, x_mod = self.find_member(x)
         return member.torque(x_mod, combo_name)
 
-    def max_torque(self, combo_name: str = 'Combo 1') -> float:
-        
+    def max_torque(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
+        """
+        Returns the maximum torsional moment in the member.
+
+        Parameters
+        ----------
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum torque value.
+            If a list of tags is provided, returns a tuple of the maximum torque
+            value and the name of the governing load combination.
+        """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
+
         Tmax = None
-        for member in self.sub_members.values():
-            T = member.max_torque(combo_name)
-            if Tmax is None or T > Tmax:
-                Tmax = T
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                T = member.max_torque(name)
+                if Tmax is None or T > Tmax:
+                    Tmax = T
+                    governing_combo = name
+
+        if Tmax is None:
+            Tmax = 0
+        if isinstance(combo_tags, list):
+            return (Tmax, governing_combo)
         return Tmax
 
-    def min_torque(self, combo_name: str = 'Combo 1') -> float:
+    def min_torque(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum torsional moment in the member.
 
         Parameters
         ----------
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum torque value.
+            If a list of tags is provided, returns a tuple of the minimum torque
+            value and the name of the governing load combination.
         """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
 
         Tmin = None
-        for member in self.sub_members.values():
-            T = member.min_torque(combo_name)
-            if Tmin is None or T < Tmin:
-                Tmin = T
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                T = member.min_torque(name)
+                if Tmin is None or T < Tmin:
+                    Tmin = T
+                    governing_combo = name
+
+        if Tmin is None:
+            Tmin = 0
+        if isinstance(combo_tags, list):
+            return (Tmin, governing_combo)
         return Tmin
 
-    def plot_torque(self, combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_torque(self, combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                    figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the torque diagram for the member
+        Plots the torque diagram for the member.
 
         Parameters
         ----------
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
 
         # Import 'pyplot' if not already done
@@ -606,19 +793,34 @@ class PhysMember(Member3D):
             from matplotlib import pyplot as plt
             PhysMember.__plt = plt
 
-        fig, ax = PhysMember.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = PhysMember.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        # Generate the torque diagram
-        T_array = self.torque_array(n_points, combo_name)
-        x = T_array[0]
-        T = T_array[1]
+        if len(combo_names) == 1:
+            x, T = self.torque_array(n_points, combo_names[0])
+            ax.plot(x, T)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, T = self.torque_array(n_points, name)
+                env_max = T if env_max is None else maximum(env_max, T)
+                env_min = T if env_min is None else minimum(env_min, T)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        PhysMember.__plt.plot(x, T)
-        PhysMember.__plt.ylabel('Torque')
-        PhysMember.__plt.xlabel('Location')
-        PhysMember.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel('Torque (Mx; Warping Torsion Not Included)')
+        ax.set_xlabel('Location')
         PhysMember.__plt.show()
 
     def torque_array(self, n_points: int, combo_name='Combo 1', x_array=None) -> NDArray[float64]:
@@ -703,34 +905,97 @@ class PhysMember(Member3D):
         member, x_mod = self.find_member(x)
         return member.axial(x_mod, combo_name)
 
-    def max_axial(self, combo_name: str = 'Combo 1') -> float:
-        
-        Pmax = None
-        for member in self.sub_members.values():
-            P = member.max_axial(combo_name)
-            if Pmax is None or P > Pmax:
-                Pmax = P
-        return Pmax
-
-    def min_axial(self, combo_name: str = 'Combo 1') -> float:
-
-        Pmin = None
-        for member in self.sub_members.values():
-            P = member.min_axial(combo_name)
-            if Pmin is None or P < Pmin:
-                Pmin = P
-        return Pmin
-
-    def plot_axial(self, combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def max_axial(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
-        Plots the axial force diagram for the member
+        Returns the maximum axial force in the member.
 
         Parameters
         ----------
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum axial value.
+            If a list of tags is provided, returns a tuple of the maximum axial
+            value and the name of the governing load combination.
+        """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
+
+        Pmax = None
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                P = member.max_axial(name)
+                if Pmax is None or P > Pmax:
+                    Pmax = P
+                    governing_combo = name
+
+        if Pmax is None:
+            Pmax = 0
+        if isinstance(combo_tags, list):
+            return (Pmax, governing_combo)
+        return Pmax
+
+    def min_axial(self, combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
+        """
+        Returns the minimum axial force in the member.
+
+        Parameters
+        ----------
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum axial value.
+            If a list of tags is provided, returns a tuple of the minimum axial
+            value and the name of the governing load combination.
+        """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
+
+        Pmin = None
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                P = member.min_axial(name)
+                if Pmin is None or P < Pmin:
+                    Pmin = P
+                    governing_combo = name
+
+        if Pmin is None:
+            Pmin = 0
+        if isinstance(combo_tags, list):
+            return (Pmin, governing_combo)
+        return Pmin
+
+    def plot_axial(self, combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                   figsize: tuple[float, float] = (7, 3)) -> None:
+        """
+        Plots the axial force diagram for the member.
+
+        Parameters
+        ----------
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
 
         # Import 'pyplot' if not already done
@@ -738,19 +1003,34 @@ class PhysMember(Member3D):
             from matplotlib import pyplot as plt
             PhysMember.__plt = plt
 
-        fig, ax = PhysMember.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = PhysMember.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        # Generate the axial force array
-        P_array = self.axial_array(n_points, combo_name)
-        x = P_array[0]
-        P = P_array[1]
+        if len(combo_names) == 1:
+            x, P = self.axial_array(n_points, combo_names[0])
+            ax.plot(x, P)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, P = self.axial_array(n_points, name)
+                env_max = P if env_max is None else maximum(env_max, P)
+                env_min = P if env_min is None else minimum(env_min, P)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        PhysMember.__plt.plot(x, P)
-        PhysMember.__plt.ylabel('Axial Force')
-        PhysMember.__plt.xlabel('Location')
-        PhysMember.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel('Axial (Fx)')
+        ax.set_xlabel('Location')
         PhysMember.__plt.show()
 
     def axial_array(self, n_points: int, combo_name='Combo 1', x_array=None) -> NDArray[float64]:
@@ -839,42 +1119,84 @@ class PhysMember(Member3D):
         member, x_mod = self.find_member(x)
         return member.deflection(Direction, x_mod, combo_name)
 
-    def max_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str = 'Combo 1') -> float:
+    def max_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the maximum deflection in the member.
-        
+
         Parameters
         ----------
-        Direction : {'dy', 'dz'}
+        Direction : {'dx', 'dy', 'dz'}
             The direction in which to find the maximum deflection.
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the maximum deflection.
+            If a list of tags is provided, returns a tuple of the maximum
+            deflection and the name of the governing load combination.
         """
+
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
 
         dmax = None
-        for member in self.sub_members.values():
-            d = member.max_deflection(Direction, combo_name)
-            if dmax is None or d > dmax:
-                dmax = d
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                d = member.max_deflection(Direction, name)
+                if dmax is None or d > dmax:
+                    dmax = d
+                    governing_combo = name
+
+        if dmax is None:
+            dmax = 0
+        if isinstance(combo_tags, list):
+            return (dmax, governing_combo)
         return dmax
 
-    def min_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str = 'Combo 1') -> float:
+    def min_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_tags: str | list[str] = 'Combo 1') -> float | tuple[float, str]:
         """
         Returns the minimum deflection in the member.
-        
+
         Parameters
         ----------
-        Direction : {'dy', 'dz'}
+        Direction : {'dx', 'dy', 'dz'}
             The direction in which to find the minimum deflection.
-        combo_name : string
-            The name of the load combination to get the results for (not the load combination itself).
+        combo_tags : str or list of str
+            A single load combination name, or a list of combo tags.
+
+        Returns
+        -------
+        float or tuple of (float, str)
+            If a single combo name is provided, returns the minimum deflection.
+            If a list of tags is provided, returns a tuple of the minimum
+            deflection and the name of the governing load combination.
         """
 
+        if isinstance(combo_tags, str):
+            combo_names = [combo_tags]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_tags)]
+
         dmin = None
-        for member in self.sub_members.values():
-            d = member.min_deflection(Direction, combo_name)
-            if dmin is None or d < dmin:
-                dmin = d
+        governing_combo = None
+        for name in combo_names:
+            for member in self.sub_members.values():
+                d = member.min_deflection(Direction, name)
+                if dmin is None or d < dmin:
+                    dmin = d
+                    governing_combo = name
+
+        if dmin is None:
+            dmin = 0
+        if isinstance(combo_tags, list):
+            return (dmin, governing_combo)
         return dmin
 
     def rel_deflection(self, Direction: Literal['dx', 'dy', 'dz'], x: float, combo_name: str = 'Combo 1') -> float:
@@ -897,9 +1219,10 @@ class PhysMember(Member3D):
         member, x_mod = self.find_member(x)
         return member.rel_deflection(Direction, x_mod, combo_name)
 
-    def plot_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str = 'Combo 1', n_points: int = 20) -> None:
+    def plot_deflection(self, Direction: Literal['dx', 'dy', 'dz'], combo_name: str | list[str] = 'Combo 1', n_points: int = 20,
+                        figsize: tuple[float, float] = (7, 3)) -> None:
         """
-        Plots the deflection diagram for the member
+        Plots the deflection diagram for the member.
 
         Parameters
         ----------
@@ -907,10 +1230,14 @@ class PhysMember(Member3D):
             The direction in which to plot the deflection. Must be one of the following:
                 'dy' = Deflection in the local y-axis.
                 'dz' = Deflection in the local z-axis.
-        combo_name : string
-            The name of the load combination to get the results for (not the combination itself).
+        combo_name : string or list of strings
+            A single load combination name, or a list of combo tags. When a
+            list of tags is provided, each matching combo is plotted and a
+            max/min envelope is shown.
         n_points: int
             The number of points used to generate the plot
+        figsize : tuple of (float, float)
+            Figure size in inches as (width, height).
         """
 
         # Import 'pyplot' if not already done
@@ -918,18 +1245,34 @@ class PhysMember(Member3D):
             from matplotlib import pyplot as plt
             PhysMember.__plt = plt
 
-        fig, ax = PhysMember.__plt.subplots()
+        if isinstance(combo_name, str):
+            combo_names = [combo_name]
+        else:
+            combo_names = [name for name, combo in self.model.load_combos.items()
+                           if combo.combo_tags is not None and any(tag in combo.combo_tags for tag in combo_name)]
+
+        fig, ax = PhysMember.__plt.subplots(figsize=figsize)
         ax.axhline(0, color='black', lw=1)
         ax.grid()
 
-        d_array = self.deflection_array(Direction, n_points, combo_name)
-        x = d_array[0]
-        d = d_array[1]
+        if len(combo_names) == 1:
+            x, d = self.deflection_array(Direction, n_points, combo_names[0])
+            ax.plot(x, d)
+            ax.set_title('Member ' + self.name + '\n' + combo_names[0])
+        else:
+            env_max = None
+            env_min = None
+            for name in combo_names:
+                x, d = self.deflection_array(Direction, n_points, name)
+                env_max = d if env_max is None else maximum(env_max, d)
+                env_min = d if env_min is None else minimum(env_min, d)
+            ax.plot(x, env_max, color='green', lw=2, label='Max Envelope')
+            ax.plot(x, env_min, color='red', lw=2, label='Min Envelope')
+            ax.legend(fontsize='small')
+            ax.set_title('Member ' + self.name + '\nEnvelope')
 
-        PhysMember.__plt.plot(x, d)
-        PhysMember.__plt.ylabel('Deflection')
-        PhysMember.__plt.xlabel('Location')
-        PhysMember.__plt.title('Member ' + self.name + '\n' + combo_name)
+        ax.set_ylabel(f'Deflection ({Direction})')
+        ax.set_xlabel('Location')
         PhysMember.__plt.show()
 
     def deflection_array(self, Direction: Literal['dx', 'dy', 'dz'], n_points: int, combo_name='Combo 1', x_array=None) -> NDArray[float64]:
@@ -987,13 +1330,39 @@ class PhysMember(Member3D):
 
             x_subm_array = x_array[filter] - x_o
 
+            # Check if second-order effects should be included in sampled deflections
+            if self.model.solution == 'P-Delta':
+                PDelta = True
+            elif self.model.solution == 'Pushover':
+                PDelta = getattr(self.model, '_pushover_P_Delta', False)
+            else:
+                PDelta = False
+
+            # An inactive submember (e.g. a slack tension-only member) carries no
+            # internal forces, so it stays straight between its end nodes rather
+            # than bending. Use the linear interpolation of its end-node
+            # displacements, which it rides along with, instead of a segment-based
+            # bending shape (see issue #317).
+            if not submember.active[combo_name]:
+                d_loc = submember.d(combo_name)
+                if Direction == 'dx':
+                    di, dj = d_loc[0, 0], d_loc[6, 0]
+                elif Direction == 'dy':
+                    di, dj = d_loc[1, 0], d_loc[7, 0]
+                elif Direction == 'dz':
+                    di, dj = d_loc[2, 0], d_loc[8, 0]
+                else:
+                    raise ValueError(f"Direction must be 'dx', 'dy' or 'dz'. {Direction} was given.")
+                L_subm = submember.L()
+                d_array = array([x_subm_array, di + (dj - di) * x_subm_array / L_subm])
+
             # Check which axis is of interest
-            if Direction == 'dx':
+            elif Direction == 'dx':
                 d_array = self._extract_vector_results(submember.SegmentsZ, x_subm_array, 'axial_deflection')
             elif Direction == 'dy':
-                d_array = self._extract_vector_results(submember.SegmentsZ, x_subm_array, 'deflection')
+                d_array = self._extract_vector_results(submember.SegmentsZ, x_subm_array, 'deflection', PDelta)
             elif Direction == 'dz':
-                d_array = self._extract_vector_results(submember.SegmentsY, x_subm_array, 'deflection')
+                d_array = self._extract_vector_results(submember.SegmentsY, x_subm_array, 'deflection', PDelta)
             else:
                 raise ValueError(f"Direction must be 'dy' or 'dz'. {Direction} was given.")
 
@@ -1012,7 +1381,7 @@ class PhysMember(Member3D):
         # Return the results
         return d_array2
 
-    def find_member(self, x: float) -> Tuple[Member3D, float]:
+    def find_member(self, x: float) -> tuple[Member3D, float]:
         """
         Returns the sub-member that the physical member's local point 'x' lies on, and 'x' modified for that sub-member's local coordinate system.
         """
@@ -1037,3 +1406,171 @@ class PhysMember(Member3D):
                 break
         else:
             raise ValueError(f"Location x={x} does not lie on this member")
+
+    def get_all_forces_array(self, combo_names: list[str], n_points: int = 20, x_array=None) -> dict[str, NDArray[float64]]:
+        """
+        Extracts all forces, moments, and deflections for multiple combos
+        and returns them as stacked arrays for vectorized processing.
+
+        Parameters
+        ----------
+        combo_names : List[str]
+            List of load combination names
+        n_points : int
+            Number of points per array (default 20). Ignored if x_array is provided.
+        x_array : array = None
+            A custom array of x values that may be provided by the user, otherwise an array
+            is generated. Values must be provided in local member coordinates (between 0 and L)
+            and be in ascending order.
+
+        Returns
+        -------
+        Dict[str, NDArray[float64]]
+            Dictionary with keys 'x', 'Fx', 'Fy', 'Fz', 'Mx', 'My', 'Mz', 'dx', 'dy', 'dz'
+            - 'x': x-coordinates along the member, shape (n_points,)
+            - 'Fx': axial force, shape (n_combos, n_points)
+            - 'Fy': shear force in local y-axis, shape (n_combos, n_points)
+            - 'Fz': shear force in local z-axis, shape (n_combos, n_points)
+            - 'Mx': torsional moment (torque), shape (n_combos, n_points)
+            - 'My': bending moment about local y-axis, shape (n_combos, n_points)
+            - 'Mz': bending moment about local z-axis, shape (n_combos, n_points)
+            - 'dx': axial deflection, shape (n_combos, n_points)
+            - 'dy': deflection in local y-axis, shape (n_combos, n_points)
+            - 'dz': deflection in local z-axis, shape (n_combos, n_points)
+        """
+        import numpy as np
+
+        P_delta = self.model.solution == 'P-Delta' or self.model.solution == 'Pushover'
+        sub_members_list = list(self.sub_members.values()) 
+        n_sub = len(sub_members_list)
+
+        # Standard path: allocate arrays
+        L = self.L()
+        if x_array is None:
+            x_array = np.linspace(0.0, L, n_points, dtype=float)
+        else:
+            x_array = np.asarray(x_array, dtype=float)
+            if any(x_array < 0) or any(x_array > L):
+                raise ValueError(f"All x values must be in the range 0 to {L}")
+        n_pts = len(x_array)
+        n_combos = len(combo_names)
+
+        # Pre-allocate output arrays for all forces, moments, and deflections
+        # Use NaN initialization to ensure we never return uninitialized garbage if any point isn't filled.
+        Fx = np.full((n_combos, n_pts), np.nan, dtype=float)
+        Fy = np.full((n_combos, n_pts), np.nan, dtype=float)
+        Fz = np.full((n_combos, n_pts), np.nan, dtype=float)
+        Mx = np.full((n_combos, n_pts), np.nan, dtype=float)
+        My = np.full((n_combos, n_pts), np.nan, dtype=float)
+        Mz = np.full((n_combos, n_pts), np.nan, dtype=float)
+        dx = np.full((n_combos, n_pts), np.nan, dtype=float)
+        dy = np.full((n_combos, n_pts), np.nan, dtype=float)
+        dz = np.full((n_combos, n_pts), np.nan, dtype=float)
+
+        # Pre-compute submember boundaries and contiguous slice indices (geometry-only, combo-independent).
+        # Important: do NOT rely on boolean masks derived from accumulated lengths (can leave "holes" from
+        # floating-point drift). Instead, assign every x to exactly one submember via searchsorted.
+        boundaries = np.empty(n_sub + 1, dtype=float)
+        boundaries[0] = 0.0
+        for i, subm in enumerate(sub_members_list):
+            boundaries[i + 1] = boundaries[i] + float(subm.L())
+        # Anchor the end exactly to the parent length, then enforce non-decreasing boundaries.
+        boundaries[-1] = float(L)
+        boundaries = np.maximum.accumulate(boundaries)
+        boundaries[0] = 0.0
+        boundaries[-1] = float(L)
+
+        sub_idx = np.searchsorted(boundaries, x_array, side="right") - 1
+        sub_idx = np.clip(sub_idx, 0, n_sub - 1)
+
+        sub_slices = []  # List of (submember, x_local, output_slice) tuples
+        for i, subm in enumerate(sub_members_list):
+            mask = sub_idx == i
+            if not mask.any():
+                continue
+
+            indices = np.nonzero(mask)[0]
+            i_start, i_end = int(indices[0]), int(indices[-1] + 1)
+            x_local = x_array[i_start:i_end] - boundaries[i]
+            # Clip to protect against tiny numerical drift at boundaries (e.g., x_local ~ -1e-15 or L+1e-15)
+            x_local = np.clip(x_local, 0.0, float(subm.L()))
+
+            sub_slices.append((subm, x_local, slice(i_start, i_end)))
+
+        for combo_idx, combo_name in enumerate(combo_names):
+            if not self.active.get(combo_name, True):
+                Fx[combo_idx, :] = 0.0
+                Fy[combo_idx, :] = 0.0
+                Fz[combo_idx, :] = 0.0
+                Mx[combo_idx, :] = 0.0
+                My[combo_idx, :] = 0.0
+                Mz[combo_idx, :] = 0.0
+                dx[combo_idx, :] = 0.0
+                dy[combo_idx, :] = 0.0
+                dz[combo_idx, :] = 0.0
+                continue
+
+            for submember, x_local, out_slice in sub_slices:
+                # Check if this sub-member is active for this combo
+                # (sub-members are Member3D instances with their own active flags for T/C behavior)
+                if not submember.active.get(combo_name, True):
+                    # Inactive sub-member contributes zero forces
+                    Fx[combo_idx, out_slice] = 0.0
+                    Fy[combo_idx, out_slice] = 0.0
+                    Fz[combo_idx, out_slice] = 0.0
+                    Mx[combo_idx, out_slice] = 0.0
+                    My[combo_idx, out_slice] = 0.0
+                    Mz[combo_idx, out_slice] = 0.0
+                    dx[combo_idx, out_slice] = 0.0
+                    dy[combo_idx, out_slice] = 0.0
+                    dz[combo_idx, out_slice] = 0.0
+                    continue
+
+                # Segment submember if needed
+                if submember._solved_combo is None or combo_name != submember._solved_combo.name:
+                    submember._segment_member(combo_name)
+                    submember._solved_combo = self.model.load_combos[combo_name]
+
+                # Apex: one pass over the segments fills all nine results. `_segment_member` builds
+                # the X, Y and Z segment lists in one loop, so they share boundaries and one lookup
+                # serves all three. Segment k holds x1 <= x < x2; the last one also holds x == x2,
+                # matching `_extract_vector_results`, which this replaces 9x per combo.
+                segs_z, segs_y, segs_x = submember.SegmentsZ, submember.SegmentsY, submember.SegmentsX
+                seg_of = np.searchsorted([seg.x1 for seg in segs_z], x_local, side='right') - 1
+                seg_of = np.clip(seg_of, 0, len(segs_z) - 1)
+                for k in np.unique(seg_of):
+                    on_seg = seg_of == k
+                    sz, sy, sx = segs_z[k], segs_y[k], segs_x[k]
+                    xs = x_local[on_seg] - sz.x1
+                    Fx[combo_idx, out_slice][on_seg] = sz.axial(xs)
+                    Fy[combo_idx, out_slice][on_seg] = sz.shear(xs)
+                    Fz[combo_idx, out_slice][on_seg] = sy.shear(xs)
+                    Mx[combo_idx, out_slice][on_seg] = sx.torsion(xs)
+                    My[combo_idx, out_slice][on_seg] = sy.moment(xs, P_delta)
+                    Mz[combo_idx, out_slice][on_seg] = sz.moment(xs, P_delta)
+                    dx[combo_idx, out_slice][on_seg] = sz.axial_deflection(xs)
+                    dy[combo_idx, out_slice][on_seg] = sz.deflection(xs)
+                    dz[combo_idx, out_slice][on_seg] = sy.deflection(xs)
+
+        # Safety check: if anything remains unfilled, fail loudly instead of returning garbage values.
+        missing_pts = np.isnan(Fx).any(axis=0)
+        if missing_pts.any():
+            missing_x = x_array[missing_pts]
+            member_name = getattr(self, "name", "<unknown>")
+            raise ValueError(
+                f"Unfilled results detected in get_all_forces_array for member={member_name}. "
+                f"First missing x={float(missing_x[0])} (total missing={int(missing_x.size)})."
+            )
+
+        return {
+            'x': x_array,
+            'Fx': Fx,
+            'Fy': Fy,
+            'Fz': Fz,
+            'Mx': Mx,
+            'My': My,
+            'Mz': Mz,
+            'dx': dx,
+            'dy': dy,
+            'dz': dz
+        }
