@@ -156,3 +156,18 @@ def test_parallel_and_sequential_solves_match(monkeypatch):
 ])
 def test_superlu_thread_safety_version_gate(version, safe):
     assert superlu_solve_is_thread_safe(version) is safe
+
+
+def test_no_nested_pool_when_called_from_a_worker_thread(monkeypatch):
+    """A caller analyzing models on its own threads gets sequential combos, not a pool per model."""
+    import concurrent.futures
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(fem_module, 'is_free_threaded', lambda: True)
+    with ThreadPoolExecutor(1) as outer:  # created before the patch below, so it still works
+        def no_pool(*args, **kwargs):
+            raise AssertionError('analyze_linear started a pool from a worker thread')
+        monkeypatch.setattr(concurrent.futures, 'ThreadPoolExecutor', no_pool)
+        m = _frame_with_combos()
+        outer.submit(m.analyze_linear, sparse=False).result()  # dense pools on any scipy
+    assert m.nodes['N1'].DX['Combo 0'] != 0

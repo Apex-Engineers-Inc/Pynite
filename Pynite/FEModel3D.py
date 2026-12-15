@@ -3,6 +3,7 @@
 from __future__ import annotations  # Allows more recent type hints features
 from typing import TYPE_CHECKING, Literal
 
+import threading
 import numpy as np
 from numpy import array, zeros, matmul, subtract
 from numpy.linalg import solve
@@ -2109,7 +2110,9 @@ class FEModel3D():
         """Performs first-order static analysis. This analysis procedure is much faster since it only assembles the global stiffness matrix once, rather than once for each load combination. It is not appropriate when non-linear behavior such as tension/compression only analysis or P-Delta analysis are required.
 
         On Python 3.14t (free-threaded build), this method automatically uses parallel processing
-        for improved performance when analyzing 4 or more load combinations. The sparse solver
+        for improved performance when analyzing 4 or more load combinations, if it is called from
+        the main thread. Called from another thread, it assumes the caller is already analyzing
+        models in parallel and solves the combinations one at a time. The sparse solver
         only runs in parallel on scipy 1.18.1 or newer; on older scipy, concurrent
         ``SuperLU.solve`` calls corrupt the heap, so those combinations are solved one at a time.
         Callers that run Pynite on many threads should set ``OPENBLAS_NUM_THREADS=1`` before
@@ -2199,7 +2202,12 @@ class FEModel3D():
 
         # Auto-detect parallel processing capability
         # Use threads if running on free-threaded Python (no GIL) with 4+ combos
+        # Only from the main thread: a caller already running analyses on its own threads (one model
+        # per thread) gets nothing from a second pool per model. Each per-model pool adds threads, and
+        # numpy's small-array allocations don't scale across threads, so nesting measured 2-7x slower
+        # than solving the combos sequentially. On its own, a model gains 6-27% from the pool.
         use_parallel = (is_free_threaded() and len(combo_list) >= 4
+                        and threading.current_thread() is threading.main_thread()
                         and (not sparse or superlu_solve_is_thread_safe()))
 
         if use_parallel:
