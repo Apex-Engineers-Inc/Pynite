@@ -4,23 +4,13 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
+from rustest import raises
 
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_Unstable(unittest.TestCase):
+class Test_Unstable:
     ''' Tests that should raise instability errors.'''
 
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
-        
     def test_unstable_supports(self):
 
         # This test checks the Pynite's ability to detect unstable support conditions
@@ -58,5 +48,5 @@ class Test_Unstable(unittest.TestCase):
         # Add a nodal lateral load of 50 kips at the left side of the frame
         MomentFrame.add_node_load("N2", "FX", 50)
         # Analyze the frame - we should see an error message that the structure is unstable
-        with self.assertRaises(Exception):
+        with raises(Exception):
             MomentFrame.analyze()

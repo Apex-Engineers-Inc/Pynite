@@ -11,7 +11,8 @@ result as ``[n]`` instead of ``[n][0]``.
 
 import os
 import tempfile
-import unittest
+
+from rustest import mark
 
 from Pynite import FEModel3D
 
@@ -57,8 +58,8 @@ def _build_model() -> FEModel3D:
     return model
 
 
-@unittest.skipUnless(HAS_JINJA, "reporting extra (Jinja2) not installed")
-class TestReporting(unittest.TestCase):
+@mark.skipif(not HAS_JINJA, reason="reporting extra (Jinja2) not installed")
+class TestReporting:
     def test_report_with_quads_and_plates(self) -> None:
         """create_report must not raise KeyError 'Combo 1' (issue #268)."""
         model = _build_model()
@@ -67,12 +68,8 @@ class TestReporting(unittest.TestCase):
         # Must not raise (previously raised KeyError: 'Combo 1').
         Reporting.create_report(model, format="html", output_filepath=out)
 
-        self.assertTrue(os.path.exists(out))
+        assert os.path.exists(out)
         html = open(out, encoding="utf-8").read()
         # The analyzed combo is reported, and the unanalyzed default is absent.
-        self.assertIn("1.4D", html)
-        self.assertNotIn("Combo 1", html)
-
-
-if __name__ == "__main__":
-    unittest.main()
+        assert "1.4D" in html
+        assert "Combo 1" not in html

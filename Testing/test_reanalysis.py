@@ -4,21 +4,11 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
+from rustest import approx
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_2D_Frame(unittest.TestCase):
+class Test_2D_Frame:
     ''' Tests of analyzing 2D frames. '''
-
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
 
     def test_reanalysis(self):
 
@@ -67,4 +57,4 @@ class Test_2D_Frame(unittest.TestCase):
 
         # print(d1, d2)
 
-        self.assertNotAlmostEqual(d1/d2, 1, 3)
+        assert d1/d2 != approx(1, abs=0.0005)

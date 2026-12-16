@@ -1,23 +1,23 @@
 """Tests for load combination factors, tags, and case management."""
 
-import unittest
+from rustest import approx
 
 from Pynite import FEModel3D
 from Pynite.LoadCombo import LoadCombo
 
 
-class TestLoadCombo(unittest.TestCase):
+class TestLoadCombo:
     """Tests for LoadCombo class."""
 
     def test_default_factors_are_independent(self):
         first, second = LoadCombo('First'), LoadCombo('Second')
         first.AddLoadCase('D', 1.2)
         second.AddLoadCase('L', 1.6)
-        self.assertEqual(first.factors, {'D': 1.2})
-        self.assertEqual(second.factors, {'L': 1.6})
-        self.assertEqual(LoadCombo('Later').factors, {})
+        assert first.factors == {'D': 1.2}
+        assert second.factors == {'L': 1.6}
+        assert LoadCombo('Later').factors == {}
         first.DeleteLoadCase('D')
-        self.assertEqual(second.factors, {'L': 1.6})
+        assert second.factors == {'L': 1.6}
 
     def test_default_factors_keep_analysis_combinations_separate(self):
         model = FEModel3D()
@@ -36,38 +36,38 @@ class TestLoadCombo(unittest.TestCase):
         model.load_combos[second.name] = second
 
         model.analyze_linear()
-        self.assertAlmostEqual(model.nodes['Fixed'].RxnFY['D only'], 12)
-        self.assertAlmostEqual(model.nodes['Fixed'].RxnFY['L only'], 8)
+        assert model.nodes['Fixed'].RxnFY['D only'] == approx(12, abs=5e-8)
+        assert model.nodes['Fixed'].RxnFY['L only'] == approx(8, abs=5e-8)
 
     def test_loadcombo_creation_empty(self):
         combo = LoadCombo('D', factors={})
-        self.assertEqual(combo.name, 'D')
-        self.assertEqual(combo.factors, {})
-        self.assertIsNone(combo.combo_tags)
+        assert combo.name == 'D'
+        assert combo.factors == {}
+        assert combo.combo_tags is None
 
     def test_loadcombo_creation_with_factors(self):
         combo = LoadCombo('1.2D+1.6L', factors={'D': 1.2, 'L': 1.6})
-        self.assertEqual(combo.factors['D'], 1.2)
-        self.assertEqual(combo.factors['L'], 1.6)
+        assert combo.factors['D'] == 1.2
+        assert combo.factors['L'] == 1.6
 
     def test_loadcombo_with_tags(self):
         combo = LoadCombo('Strength', combo_tags=['strength', 'ultimate'])
-        self.assertEqual(combo.combo_tags, ['strength', 'ultimate'])
+        assert combo.combo_tags == ['strength', 'ultimate']
 
     def test_add_load_case(self):
         combo = LoadCombo('My Combo')
         combo.AddLoadCase('D', 1.2)
-        self.assertEqual(combo.factors['D'], 1.2)
+        assert combo.factors['D'] == 1.2
         combo.AddLoadCase('L', 1.6)
-        self.assertEqual(combo.factors['L'], 1.6)
+        assert combo.factors['L'] == 1.6
 
     def test_delete_load_case(self):
         combo = LoadCombo('My Combo', factors={'D': 1.2, 'L': 1.6})
         combo.DeleteLoadCase('L')
-        self.assertNotIn('L', combo.factors)
-        self.assertIn('D', combo.factors)
+        assert 'L' not in combo.factors
+        assert 'D' in combo.factors
 
     def test_overwrite_load_case(self):
         combo = LoadCombo('My Combo', factors={'D': 1.2})
         combo.AddLoadCase('D', 1.5)
-        self.assertEqual(combo.factors['D'], 1.5)
+        assert combo.factors['D'] == 1.5

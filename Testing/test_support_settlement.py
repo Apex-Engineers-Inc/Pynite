@@ -9,21 +9,10 @@ Aslam Kassimali
 Example 13.14
 """
 
-import unittest
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_Support_Settlement(unittest.TestCase):
+class Test_Support_Settlement:
     ''' Test for support settlements. '''
-
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
 
     def test_support_settlement(self):
 
@@ -84,4 +73,4 @@ class Test_Support_Settlement(unittest.TestCase):
             # There are some known rounding errors in the "textbook values" listed above. These
             # rounding errors cause up to a 7.6% difference from the theoretical solution.
             # Check that the Pynite reactions are within 7.6% of the textbook values
-            self.assertLess(abs(PyNite_rxn/text_rxn - 1), 0.076, msg=name)
+            assert abs(PyNite_rxn/text_rxn - 1) < 0.076, name

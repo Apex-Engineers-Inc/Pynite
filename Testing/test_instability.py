@@ -7,27 +7,26 @@
 # degrees of freedom with zero diagonal stiffness; these models are globally rank-deficient while
 # every diagonal term is non-zero.
 
-import unittest
-from unittest.mock import patch
+from rustest import approx, raises
 
 import numpy as np
 from Pynite import FEModel3D
 from Pynite import Analysis
 
 
-class TestInstabilityDetection(unittest.TestCase):
+class TestInstabilityDetection:
     """Globally unstable models must raise, while stable models must still solve."""
 
     def test_hinge_mechanism_raises_sparse(self):
         # Issue #275: a two-span beam joined by an internal hinge with no support at the hinge is a
         # mechanism. Both the dense and sparse solvers previously returned erroneous finite results.
         model = self._hinge_mechanism()
-        with self.assertRaises(Exception):
+        with raises(Exception):
             model.analyze(sparse=True, check_statics=False)
 
     def test_hinge_mechanism_raises_dense(self):
         model = self._hinge_mechanism()
-        with self.assertRaises(Exception):
+        with raises(Exception):
             model.analyze(sparse=False, check_statics=False)
 
     def test_unsupported_member_raises(self):
@@ -39,7 +38,7 @@ class TestInstabilityDetection(unittest.TestCase):
             model.add_material('Steel', 29000, 11400, 0.5, 490 / 1000 / 12**3)
             model.add_section('Section', 10, 100, 150, 250)
             model.add_member('M1', 'N1', 'N2', 'Steel', 'Section')
-            with self.assertRaises(Exception):
+            with raises(Exception):
                 model.analyze(sparse=sparse, check_statics=False)
 
     def test_unsupported_frame_raises(self):
@@ -58,7 +57,7 @@ class TestInstabilityDetection(unittest.TestCase):
             model.add_member('M2', 'N4', 'N3', 'Steel', 'Section')
             model.add_member('M3', 'N2', 'N3', 'Steel', 'Section2')
             model.add_node_load('N2', 'FX', 50)
-            with self.assertRaises(Exception):
+            with raises(Exception):
                 model.analyze(sparse=sparse, check_statics=False)
 
     def test_stable_model_still_solves(self):
@@ -67,7 +66,7 @@ class TestInstabilityDetection(unittest.TestCase):
         for sparse in (True, False):
             model = self._propped_cantilever()
             model.analyze(sparse=sparse, check_statics=False)
-            self.assertAlmostEqual(model.nodes['n1'].RxnFY['Combo 1'], 6.25, places=4)
+            assert model.nodes['n1'].RxnFY['Combo 1'] == approx(6.25, abs=0.00005)
 
     def test_check_stability_false_skips_check(self):
         # With ``check_stability=False`` the stability check is bypassed (the historical fast path),
@@ -81,16 +80,16 @@ class TestInstabilityDetection(unittest.TestCase):
             pass
         stable = self._propped_cantilever()
         stable.analyze(sparse=True, check_stability=False, check_statics=False)
-        self.assertAlmostEqual(stable.nodes['n1'].RxnFY['Combo 1'], 6.25, places=4)
+        assert stable.nodes['n1'].RxnFY['Combo 1'] == approx(6.25, abs=0.00005)
 
-    def test_zero_rhs_nonzero_solution_is_unstable(self):
+    def test_zero_rhs_nonzero_solution_is_unstable(self, monkeypatch):
         # In the homogeneous-load case the stable solution is uniquely zero. A nonzero solution from
         # the solver indicates a singular system and should be treated as unstable.
         K11 = np.eye(2)
         rhs = np.zeros((2, 1))
-        with patch('Pynite.Analysis.solve', return_value=np.array([[1.0], [0.0]])):
-            with self.assertRaises(Exception):
-                Analysis._solve_unknown_disp(K11, rhs, sparse=False, check_stability=True)
+        monkeypatch.setattr(Analysis, 'solve', lambda *args, **kwargs: np.array([[1.0], [0.0]]))
+        with raises(Exception):
+            Analysis._solve_unknown_disp(K11, rhs, sparse=False, check_stability=True)
 
     @staticmethod
     def _hinge_mechanism():
@@ -121,7 +120,3 @@ class TestInstabilityDetection(unittest.TestCase):
         model.def_support('n2', 0, 1, 1, 0, 0, 0)
         model.add_member_dist_load('m', 'Fy', -1, -1)
         return model
-
-
-if __name__ == '__main__':
-    unittest.main()

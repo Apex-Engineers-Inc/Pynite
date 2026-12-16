@@ -97,13 +97,15 @@ assert plate.material is steel
 What a useful test for the same change looks like:
 
 ```python
+from rustest import approx
+
 # Builds a real model, then checks that the analysis responds to the material.
 model.analyze_linear()
 delta_1 = max(node.DX['Combo 1'] for node in model.nodes.values())
 model.materials['Steel'].E *= 2
 model.analyze_linear()
 delta_2 = max(node.DX['Combo 1'] for node in model.nodes.values())
-assert delta_2 == pytest.approx(delta_1/2)
+assert delta_2 == approx(delta_1/2)
 ```
 
 Run tests inside the managed environment using `uv run`:
@@ -113,9 +115,10 @@ uv run --locked rustest
 ```
 
 The test runner is [rustest](https://github.com/Apex-Engineers-Inc/rustest), which needs Python 3.12
-or newer. Tests are written in pytest style and still `import pytest`: rustest provides that module,
-and pytest itself is not installed. Do not use `unittest`'s `self.subTest()`. rustest 1.1.0 ignores
-failures inside it, so the test always passes.
+or newer. Write tests with plain `assert` and the helpers in `rustest` (`approx`, `raises`, `fixture`,
+`mark`), not `unittest`: rustest 1.1.0 ignores failures inside `self.subTest()`, so those tests always
+pass. Some older tests still `import pytest`. rustest provides that module, and pytest itself is not
+installed.
 
 ## Linting
 
