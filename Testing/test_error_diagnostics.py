@@ -3,32 +3,24 @@ MIT License
 
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 
-Tests for the _diagnose_singularity function in Analysis.py.
-These tests verify that meaningful error messages are provided when
-analysis fails due to various modeling issues.
+Tests for the model diagnostics in Diagnostics.py, through `FEModel3D.diagnose` and the
+`AnalysisError` raised when an analysis fails. These tests verify that the report names what is
+wrong with a model, and that it stays quiet about models that are sound.
 """
 
-import unittest
-import warnings
+from rustest import approx, mark, raises
 from Pynite import FEModel3D
-import sys
-from io import StringIO
+from Pynite.Analysis import AnalysisError
 
 
-class TestDiagnoseSingularity(unittest.TestCase):
-    """Tests for the _diagnose_singularity diagnostic function."""
+def problems(model):
+    """The titles of the errors and warnings `diagnose` reports for a model."""
+    return [issue['title'] for issue in model.diagnose().to_dict_list()]
 
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-        # Treat warnings as errors so scipy's MatrixRankWarning raises an exception
-        warnings.filterwarnings('error')
 
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
-        # Reset warning filters
-        warnings.resetwarnings()
+@mark.filterwarnings('error')
+class TestDiagnoseSingularity:
+    """Tests for the errors raised when a model's stiffness matrix is singular."""
 
     def _create_basic_model(self):
         """Helper to create a basic model with material and section defined."""
@@ -46,10 +38,10 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        self.assertIn('NO SUPPORTS DEFINED', str(context.exception))
+        assert 'No supports defined' in str(context.value)
 
     def test_disconnected_node(self):
         """Test that disconnected nodes are correctly identified."""
@@ -63,11 +55,11 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        self.assertIn('DISCONNECTED NODES', str(context.exception))
-        self.assertIn('N3', str(context.exception))
+        assert 'Unconnected nodes' in str(context.value)
+        assert 'N3' in str(context.value)
 
     def test_multiple_disconnected_nodes(self):
         """Test that multiple disconnected nodes are identified."""
@@ -82,13 +74,13 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        error_msg = str(context.exception)
-        self.assertIn('DISCONNECTED NODES', error_msg)
-        self.assertIn('N3', error_msg)
-        self.assertIn('N4', error_msg)
+        error_msg = str(context.value)
+        assert 'Unconnected nodes' in error_msg
+        assert 'N3' in error_msg
+        assert 'N4' in error_msg
 
     def test_unstable_dof_rotation(self):
         """Test that unstable rotational DOFs are identified for a truss-like model."""
@@ -112,16 +104,14 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_node_load('N3', 'FY', -10, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        error_msg = str(context.exception)
-        # Should identify unstable DOFs or mechanism
-        self.assertTrue(
-            'UNSTABLE DEGREES OF FREEDOM' in error_msg or
-            'POTENTIAL MECHANISM' in error_msg or
-            'SINGULAR STIFFNESS MATRIX' in error_msg
-        )
+        error_msg = str(context.value)
+        # N3 is free to spin about both bending axes
+        assert 'Moment release mechanisms — My axis' in error_msg
+        assert 'Moment release mechanisms — Mz axis' in error_msg
+        assert 'N3' in error_msg
 
     def test_unsupported_translation(self):
         """Test that unsupported translational DOFs are identified."""
@@ -138,12 +128,14 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False, sparse=True)
 
-        error_msg = str(context.exception)
-        # Should identify the global instability
-        self.assertIn('SINGULAR STIFFNESS MATRIX', error_msg)
+        error_msg = str(context.value)
+        # X is the only direction the structure can slide in
+        assert 'Translation in X' in error_msg
+        assert 'Translation in Y' not in error_msg
+        assert 'Translation in Z' not in error_msg
 
     def test_cantilever_without_support(self):
         """Test that a cantilever without proper support is identified."""
@@ -157,12 +149,12 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False, sparse=True)
 
-        error_msg = str(context.exception)
-        # Should identify unstable DOFs
-        self.assertIn('SINGULAR STIFFNESS MATRIX', error_msg)
+        error_msg = str(context.value)
+        assert 'Insufficient boundary conditions (1 restrained DOFs)' in error_msg
+        assert 'Translation in Y' in error_msg
 
     def test_valid_model_no_error(self):
         """Test that a valid, stable model does not trigger diagnostics."""
@@ -179,7 +171,7 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.analyze_linear(check_stability=False)
 
         # Check that the model was solved
-        self.assertEqual(model.solution, 'Linear')
+        assert model.solution == 'Linear'
 
     def test_analyze_method_diagnostics(self):
         """Test that the analyze() method also uses diagnostics."""
@@ -191,10 +183,10 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze(check_stability=False)
 
-        self.assertIn('NO SUPPORTS DEFINED', str(context.exception))
+        assert 'No supports defined' in str(context.value)
 
     def test_partially_supported_disconnected_node(self):
         """Test that a partially supported disconnected node is identified."""
@@ -210,11 +202,11 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
         # N3 is disconnected but partially supported - should still be flagged
-        self.assertIn('DISCONNECTED NODES', str(context.exception))
+        assert 'Unconnected nodes' in str(context.value)
 
     def test_fully_supported_disconnected_node_ignored(self):
         """Test that a fully supported disconnected node is NOT flagged."""
@@ -232,7 +224,7 @@ class TestDiagnoseSingularity(unittest.TestCase):
 
         # This should not raise an exception because N3 is fully supported
         model.analyze_linear(check_stability=False)
-        self.assertEqual(model.solution, 'Linear')
+        assert model.solution == 'Linear'
 
     def test_error_message_format(self):
         """Test that error messages follow expected format."""
@@ -242,25 +234,23 @@ class TestDiagnoseSingularity(unittest.TestCase):
         model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        error_msg = str(context.exception)
-        # Check for expected format elements
-        self.assertIn('SINGULAR STIFFNESS MATRIX', error_msg)
-        self.assertIn('Root cause(s) identified', error_msg)
+        # The message says what failed, why, and how to fix it
+        lines = str(context.value).splitlines()
+        assert lines[0] == 'The stiffness matrix is singular (structure is unstable)'
+        assert lines[1] == 'No supports defined'
+        assert 'Add support conditions' in lines[2]
+
+        # Apps read the same findings as data
+        assert context.value.issues[0]['title'] == 'No supports defined'
+        assert context.value.issues[0]['severity'] == 'ERROR'
 
 
-class TestDiagnoseSingularityWithPlates(unittest.TestCase):
+@mark.filterwarnings('error')
+class TestDiagnoseSingularityWithPlates:
     """Tests for diagnostics with plate elements."""
-
-    def setUp(self):
-        sys.stdout = StringIO()
-        warnings.filterwarnings('error')
-
-    def tearDown(self):
-        sys.stdout = sys.__stdout__
-        warnings.resetwarnings()
 
     def test_disconnected_node_with_plates(self):
         """Test that disconnected nodes are identified even with plate models."""
@@ -283,23 +273,16 @@ class TestDiagnoseSingularityWithPlates(unittest.TestCase):
 
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        self.assertIn('DISCONNECTED NODES', str(context.exception))
-        self.assertIn('N5', str(context.exception))
+        assert 'Unconnected nodes' in str(context.value)
+        assert 'N5' in str(context.value)
 
 
-class TestDiagnoseSingularityWithSprings(unittest.TestCase):
+@mark.filterwarnings('error')
+class TestDiagnoseSingularityWithSprings:
     """Tests for diagnostics with spring elements."""
-
-    def setUp(self):
-        sys.stdout = StringIO()
-        warnings.filterwarnings('error')
-
-    def tearDown(self):
-        sys.stdout = sys.__stdout__
-        warnings.resetwarnings()
 
     def test_spring_connects_node(self):
         """Test that springs properly connect nodes."""
@@ -318,19 +301,12 @@ class TestDiagnoseSingularityWithSprings(unittest.TestCase):
 
         # This should work - spring connects the nodes
         model.analyze_linear(check_stability=False)
-        self.assertEqual(model.solution, 'Linear')
+        assert model.solution == 'Linear'
 
 
-class TestAdditionalDiagnostics(unittest.TestCase):
+@mark.filterwarnings('error')
+class TestAdditionalDiagnostics:
     """Tests for additional diagnostic scenarios."""
-
-    def setUp(self):
-        sys.stdout = StringIO()
-        warnings.filterwarnings('error')
-
-    def tearDown(self):
-        sys.stdout = sys.__stdout__
-        warnings.resetwarnings()
 
     def _create_basic_model(self):
         """Helper to create a basic model with material and section defined."""
@@ -339,230 +315,151 @@ class TestAdditionalDiagnostics(unittest.TestCase):
         model.add_section('W8x31', 9.13, 37.1, 110, 0.536)
         return model
 
-    def test_singly_connected_node_detected(self):
-        """Test that nodes connected to only one element are identified."""
+    def test_unsupported_part_detected(self):
+        """Test that a member with no path to a support is identified."""
         model = self._create_basic_model()
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
-        model.add_node('N3', 240, 0, 0)  # Connected to only M2
-        model.add_node('N4', 360, 0, 0)  # Singly connected - only to M2
+        model.add_node('N3', 240, 0, 0)
+        model.add_node('N4', 360, 0, 0)
 
         model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
-        model.add_member('M2', 'N3', 'N4', 'Steel', 'W8x31')
+        model.add_member('M2', 'N3', 'N4', 'Steel', 'W8x31')  # Not joined to M1 or to a support
 
-        # Support N1 fully, N2 partially (to allow analysis to proceed far enough)
         model.def_support('N1', True, True, True, True, True, True)
         model.def_support('N2', False, True, True, True, True, True)
-        # N3 and N4 have no support - should trigger singly-connected warning
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
         model.add_member_dist_load('M1', 'FY', -1, -1, case='Case 1')
 
-        with self.assertRaises(Exception) as context:
+        with raises(AnalysisError) as context:
             model.analyze_linear(check_stability=False)
 
-        error_msg = str(context.exception)
-        # Should identify disconnected nodes or singly-connected nodes
-        self.assertTrue(
-            'DISCONNECTED' in error_msg or 'SINGLY-CONNECTED' in error_msg,
-            f"Expected diagnostic about node connectivity, got: {error_msg[:300]}"
-        )
+        issue, = context.value.issues
+        assert issue['title'] == 'Disconnected and unsupported structure'
+        assert set(issue['affected']) == {'N3', 'N4'}
 
     def test_near_coincident_nodes_detected(self):
-        """Test that near-coincident nodes are detected by the diagnostic function."""
-        from Pynite.Analysis import _diagnose_singularity
-        from numpy import zeros
-
+        """Test that nodes a hair apart are reported as a pair that may need merging."""
         model = self._create_basic_model()
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 0.005, 0, 0)  # Very close to N1 but not coincident
         model.add_node('N3', 120, 0, 0)
-
         model.add_member('M1', 'N1', 'N3', 'Steel', 'W8x31')
 
-        # Create a dummy K11 matrix to call the diagnostic function
-        K11 = zeros((6, 6))
-        D1_indices = list(range(6))
-
-        # Call the diagnostic function directly
-        result = _diagnose_singularity(model, K11, D1_indices, sparse=False)
-
-        # Should identify near-coincident nodes or disconnected nodes
-        self.assertTrue(
-            'NEAR-COINCIDENT' in result or 'DISCONNECTED' in result,
-            f"Expected diagnostic about near-coincident or disconnected nodes, got: {result[:300]}"
-        )
-
-    def test_plate_aspect_ratio_check(self):
-        """Test that plates with poor aspect ratios are detected."""
-        from Pynite.Analysis import _diagnose_singularity
-        from numpy import zeros
-
-        model = FEModel3D()
-        model.add_material('Concrete', 3600, 1500, 0.17, 150/1000/12**3)
-
-        # Create a plate with very poor aspect ratio (1:20)
-        model.add_node('N1', 0, 0, 0)
-        model.add_node('N2', 200, 0, 0)  # Very long edge
-        model.add_node('N3', 200, 10, 0)  # Very short edge
-        model.add_node('N4', 0, 10, 0)
-
-        model.add_plate('P1', 'N1', 'N2', 'N3', 'N4', 0.5, 'Concrete')
-
-        # Create a dummy K11 matrix to call the diagnostic function
-        K11 = zeros((24, 24))
-        D1_indices = list(range(24))
-
-        # Call the diagnostic function directly
-        result = _diagnose_singularity(model, K11, D1_indices, sparse=False)
-
-        # Should identify plate aspect ratio issue or no supports
-        self.assertTrue(
-            'PLATE/QUAD' in result or 'aspect ratio' in result or 'NO SUPPORTS' in result,
-            f"Expected diagnostic about plate geometry or supports, got: {result[:300]}"
-        )
+        issue, = [issue for issue in model.diagnose().issues if 'Near-coincident' in issue.title]
+        assert 'N1' in issue.affected_entities[0] and 'N2' in issue.affected_entities[0]
 
     def test_unmerged_nodes_detected(self):
-        """Test that singly-connected nodes near other nodes are flagged as potentially unmerged."""
-        from Pynite.Analysis import _diagnose_singularity, _prepare_model
-        from scipy.sparse import lil_matrix
-
+        """Test that a stud stopping just short of its plate is reported as unmerged nodes."""
         model = self._create_basic_model()
 
-        # Create a scenario like a framed wall where studs have separate nodes
-        # that should be merged with plate nodes
-
-        # Bottom plate nodes
+        # Bottom plate, and a stud whose own bottom node sits slightly above the plate's node
         model.add_node('BP_N1', 0, 0, 0)
         model.add_node('BP_N2', 144, 0, 0)
-
-        # Stud nodes - these are at the SAME location as plate nodes but separate
-        # Simulating floating-point precision issue by making them very slightly different
-        model.add_node('S1_i', 0.0000001, 0, 0)  # Should be at BP_N1
+        model.add_node('S1_i', 0, 0, 0.005)  # Should be at BP_N1
         model.add_node('S1_j', 0, 0, 108)
-
-        # Bottom plate
         model.add_member('BP', 'BP_N1', 'BP_N2', 'Steel', 'W8x31')
-        # Stud (not connected to plate - uses separate nodes)
         model.add_member('S1', 'S1_i', 'S1_j', 'Steel', 'W8x31')
-
-        # Support the plate
         model.def_support('BP_N1', True, True, True, True, True, True)
         model.def_support('BP_N2', True, True, True, False, False, False)
+        model.add_node_load('S1_j', 'FX', 1)
 
-        _prepare_model(model)
+        with raises(AnalysisError) as context:
+            model.analyze_linear(check_stability=False)
 
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
+        issue, = [issue for issue in context.value.issues if 'unmerged' in issue['title']]
+        assert any('S1_i near BP_N1' in suggestion for suggestion in issue['suggestions'])
 
-        result = _diagnose_singularity(model, K, D1_indices, sparse=True)
+        # Merging the two nodes, as the report suggests, fixes the model
+        model.merge_duplicate_nodes(tolerance=0.01)
+        model.analyze_linear()
 
-        # Should detect singly-connected nodes and suggest they may be unmerged
-        self.assertIn('SINGLY-CONNECTED', result)
-        # Should detect that S1_i is near BP_N1 and suggest merging
-        self.assertTrue(
-            'UNMERGED' in result or 'merge_duplicate_nodes' in result,
-            f"Expected suggestion about unmerged nodes, got: {result}"
-        )
-
-
-class TestMemberStiffnessAnalysis(unittest.TestCase):
-    """Tests for the _analyze_member_stiffnesses helper function."""
-
-    def setUp(self):
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        sys.stdout = sys.__stdout__
-
-    def test_stiffness_analysis_runs(self):
-        """Test that the stiffness analysis function runs without error."""
-        from Pynite.Analysis import _analyze_member_stiffnesses
-
-        model = FEModel3D()
-        model.add_material('Steel', 29000, 11200, 0.3, 490/1000/12**3)
-        model.add_section('W8x31', 9.13, 37.1, 110, 0.536)
-
+    def test_duplicate_nodes_detected(self):
+        """Test that two nodes at one point are reported for merging."""
+        model = self._create_basic_model()
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
-        model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
-
-        # This should run without error
-        result = _analyze_member_stiffnesses(model)
-        # Result should be a string (may be empty if no issues)
-        self.assertIsInstance(result, str)
-
-    def test_stiffness_analysis_detects_extremes(self):
-        """Test that extreme stiffness ratios are detected."""
-        from Pynite.Analysis import _analyze_member_stiffnesses
-
-        model = FEModel3D()
-        # Create materials with vastly different E values
-        model.add_material('Steel', 29000000, 11200000, 0.3, 490/1000/12**3)
-        model.add_material('Rubber', 1, 0.5, 0.49, 50/1000/12**3)  # Extremely flexible
-
-        model.add_section('Section1', 10, 100, 100, 10)
-
-        model.add_node('N1', 0, 0, 0)
-        model.add_node('N2', 120, 0, 0)
+        model.add_node('N2b', 120, 0, 0)  # Duplicate of N2
         model.add_node('N3', 240, 0, 0)
+        model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
+        model.add_member('M2', 'N2b', 'N3', 'Steel', 'W8x31')
 
-        model.add_member('M1', 'N1', 'N2', 'Steel', 'Section1')
-        model.add_member('M2', 'N2', 'N3', 'Rubber', 'Section1')
+        issue, = [issue for issue in model.diagnose().issues if 'same location' in issue.title]
+        assert issue.affected_entities == ['N2', 'N2b']
 
-        result = _analyze_member_stiffnesses(model)
-
-        # With such extreme differences, should report stiffness info
-        self.assertIn('Stiffness ratio', result)
-        # Should identify the stiff and flexible members
-        self.assertTrue(
-            'STIFFEST MEMBERS' in result or 'MOST FLEXIBLE MEMBERS' in result,
-            f"Expected member identification in: {result}"
-        )
-
-    def test_stiffness_analysis_with_short_member(self):
-        """Test that very short members are flagged."""
-        from Pynite.Analysis import _analyze_member_stiffnesses
-
-        model = FEModel3D()
-        model.add_material('Steel', 29000, 11200, 0.3, 490/1000/12**3)
-        model.add_section('W8x31', 9.13, 37.1, 110, 0.536)
-
+    def test_very_short_member_detected(self):
+        """Test that a member with next to no length is reported by name."""
+        model = self._create_basic_model()
         model.add_node('N1', 0, 0, 0)
-        model.add_node('N2', 0.01, 0, 0)  # Very short
+        model.add_node('N2', 1e-7, 0, 0)
         model.add_node('N3', 120, 0, 0)
-
         model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
         model.add_member('M2', 'N2', 'N3', 'Steel', 'W8x31')
 
-        result = _analyze_member_stiffnesses(model)
+        titles = problems(model)
+        assert any("Very short member 'M1'" in title for title in titles)
+        assert not any("'M2'" in title for title in titles)
 
-        # Should report length range showing the short member
-        self.assertIn('Length range', result)
-
-    def test_empty_model_handled(self):
-        """Test that a model with no members doesn't crash."""
-        from Pynite.Analysis import _analyze_member_stiffnesses
-
+    def test_model_without_elements_handled(self):
+        """Test that a model with nodes but no elements is reported instead of crashing."""
         model = FEModel3D()
         model.add_node('N1', 0, 0, 0)
+        assert 'No structural elements defined' in problems(model)
 
-        result = _analyze_member_stiffnesses(model)
-        self.assertEqual(result, "")
+class TestWallConnectivity:
+    """Tests for framed walls, where studs land on the plates between the plates' end nodes."""
+
+    def _wall(self, pinned_studs=False):
+        """A sound wall with a stud at each end and one in the middle. `SB` and `ST` split the plates."""
+        model = FEModel3D()
+        model.add_material('Wood', 1600, 100, 0.3, 0.000017)
+        model.add_section('2x6', 8.25, 2.06, 20.8, 1.0)
+        for name, X, Y in [('BP1', 0, 0), ('SB', 24, 0), ('BP2', 48, 0),
+                           ('TP1', 0, 96), ('ST', 24, 96), ('TP2', 48, 96)]:
+            model.add_node(name, X, Y, 0)
+        model.add_member('BPlate', 'BP1', 'BP2', 'Wood', '2x6')
+        model.add_member('TPlate', 'TP1', 'TP2', 'Wood', '2x6')
+        for name, i_node, j_node in [('Stud1', 'BP1', 'TP1'), ('Stud2', 'SB', 'ST'), ('Stud3', 'BP2', 'TP2')]:
+            model.add_member(name, i_node, j_node, 'Wood', '2x6')
+        if pinned_studs:
+            model.def_releases('Stud2', Ryi=True, Rzi=True, Ryj=True, Rzj=True)
+        model.def_support('BP1', True, True, True, True, True, True)
+        model.def_support('BP2', True, True, True, True, True, True)
+        model.add_node_load('ST', 'FY', -1)
+        return model
+
+    @mark.parametrize('pinned_studs', [False, True])
+    @mark.parametrize('analyzed', [False, True])
+    def test_sound_wall_has_no_problems(self, pinned_studs, analyzed):
+        """Test that a stud landing partway along the plates counts as connected to them."""
+        model = self._wall(pinned_studs)
+        if analyzed:
+            model.analyze_linear(check_statics=False)
+            assert sum(node.RxnFY['Combo 1'] for node in model.nodes.values()) == approx(1)
+        assert problems(model) == []
+
+    def test_only_the_loose_node_is_blamed(self):
+        """Test that a failed analysis reports the node at fault and none of the sound studs."""
+        model = self._wall()
+        model.add_node('Loose', 10, 200, 0)
+        with raises(AnalysisError) as context:
+            model.analyze_linear(check_stability=False)
+        issue, = context.value.issues
+        assert issue['affected'] == ['Loose']
+
+    def test_diagnosing_keeps_results(self):
+        """Test that diagnosing a solved model leaves a slack tension-only brace slack."""
+        model = self._wall()
+        model.add_member('Brace', 'BP1', 'TP2', 'Wood', '2x6', tension_only=True)
+        model.add_node_load('TP2', 'FX', -1)  # Puts the brace in compression
+        model.analyze(check_statics=False)
+        assert model.members['Brace'].max_axial('Combo 1') == 0
+        model.diagnose()
+        assert model.members['Brace'].max_axial('Combo 1') == 0
 
 
-class TestCoplanarStructureDetection(unittest.TestCase):
-    """Tests for coplanar (framed wall) structure detection."""
-
-    def setUp(self):
-        sys.stdout = StringIO()
-        warnings.filterwarnings('error')
-
-    def tearDown(self):
-        sys.stdout = sys.__stdout__
-        warnings.resetwarnings()
+class TestRotationRestraint:
+    """Tests for finding which rotations the supports leave free."""
 
     def _create_basic_model(self):
         """Helper to create a basic model with material and section defined."""
@@ -571,171 +468,62 @@ class TestCoplanarStructureDetection(unittest.TestCase):
         model.add_section('W8x31', 9.13, 37.1, 110, 0.536)
         return model
 
-    def test_coplanar_xz_wall_detected(self):
-        """Test that a framed wall in XZ plane with single pin support triggers coplanar warning."""
-        from Pynite.Analysis import _diagnose_singularity, _prepare_model
-        from scipy.sparse import lil_matrix
-
+    def test_wall_on_single_pin_can_rotate(self):
+        """Test that a framed wall on one pin is reported as free to rotate about every axis."""
         model = self._create_basic_model()
 
-        # Create a simple framed wall in XZ plane (Y=0)
-        # Bottom plate nodes
+        # Simple framed wall in the XZ plane
         model.add_node('N1', 0, 0, 0)
-        model.add_node('N2', 144, 0, 0)  # 12 ft wall
-
-        # Top plate nodes
-        model.add_node('N3', 0, 0, 108)  # 9 ft height
+        model.add_node('N2', 144, 0, 0)
+        model.add_node('N3', 0, 0, 108)
         model.add_node('N4', 144, 0, 108)
-
-        # Bottom plate
         model.add_member('BP', 'N1', 'N2', 'Steel', 'W8x31')
-        # Top plate
         model.add_member('TP', 'N3', 'N4', 'Steel', 'W8x31')
-        # Studs
         model.add_member('S1', 'N1', 'N3', 'Steel', 'W8x31')
         model.add_member('S2', 'N2', 'N4', 'Steel', 'W8x31')
-
-        # Single pin support - RY is NOT geometrically restrained
-        # (only one DZ support, can't prevent rotation about Y)
         model.def_support('N1', True, True, True, False, False, False)
 
-        # Prepare model to assign node IDs
-        _prepare_model(model)
+        report = model.diagnose()
+        assert 'Insufficient boundary conditions (3 restrained DOFs)' in [issue.title for issue in report.issues]
+        assert [mode[:16] for mode in report.supports.rigid_body_modes] == \
+            ['Rotation about X', 'Rotation about Y', 'Rotation about Z']
 
-        # Create a simple matrix for testing
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        # Call the diagnostic function
-        result = _diagnose_singularity(model, K, D1_indices, sparse=True)
-
-        # Should detect this is a coplanar structure in XZ plane and warn about RY
-        self.assertIn('COPLANAR', result)
-        self.assertIn('XZ', result)
-        self.assertIn('RY', result)
-
-    def test_non_coplanar_model_no_warning(self):
-        """Test that a 3D model does not trigger coplanar warning."""
-        from Pynite.Analysis import _diagnose_singularity, _prepare_model
-        from scipy.sparse import lil_matrix
-
+    def test_fixed_3d_model_has_no_problems(self):
+        """Test that cantilevers off one fixed node, out of any one plane, are not reported."""
         model = self._create_basic_model()
-
-        # Create a simple 3D structure (not coplanar)
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
         model.add_node('N3', 0, 120, 0)
         model.add_node('N4', 0, 0, 120)  # Out of XY plane
-
         model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
         model.add_member('M2', 'N1', 'N3', 'Steel', 'W8x31')
         model.add_member('M3', 'N1', 'N4', 'Steel', 'W8x31')
-
-        # Fully support one node
         model.def_support('N1', True, True, True, True, True, True)
 
-        _prepare_model(model)
-
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = _diagnose_singularity(model, K, D1_indices, sparse=True)
-
-        # Should NOT detect coplanar warning
-        self.assertNotIn('COPLANAR', result)
-
-
-class TestGeometricRotationRestraint(unittest.TestCase):
-    """Tests for geometric rotation restraint detection (pin supports in triangle pattern)."""
-
-    def setUp(self):
-        sys.stdout = StringIO()
-        warnings.filterwarnings('error')
-
-    def tearDown(self):
-        sys.stdout = sys.__stdout__
-        warnings.resetwarnings()
-
-    def _create_basic_model(self):
-        """Helper to create a basic model with material and section defined."""
-        model = FEModel3D()
-        model.add_material('Steel', 29000, 11200, 0.3, 490/1000/12**3)
-        model.add_section('W8x31', 9.13, 37.1, 110, 0.536)
-        return model
+        assert problems(model) == []
 
     def test_triangle_pins_no_rotation_warning(self):
-        """Test that 3 pin supports in a triangle don't trigger rotation warnings."""
-        from Pynite.Analysis import _diagnose_singularity, _prepare_model
-        from scipy.sparse import lil_matrix
-
+        """Test that 3 pin supports in a triangle restrain every rotation between them."""
         model = self._create_basic_model()
-
-        # Create a simple triangular frame with 3 pin supports
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
         model.add_node('N3', 60, 100, 0)
-
         model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
         model.add_member('M2', 'N2', 'N3', 'Steel', 'W8x31')
         model.add_member('M3', 'N3', 'N1', 'Steel', 'W8x31')
+        for name in ('N1', 'N2', 'N3'):
+            model.def_support(name, True, True, True, False, False, False)
 
-        # 3 pin supports (DX, DY, DZ only - no rotational supports)
-        model.def_support('N1', True, True, True, False, False, False)
-        model.def_support('N2', True, True, True, False, False, False)
-        model.def_support('N3', True, True, True, False, False, False)
-
-        _prepare_model(model)
-
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = _diagnose_singularity(model, K, D1_indices, sparse=True)
-
-        # Should NOT warn about missing RX, RY, RZ because geometry prevents rotation
-        self.assertNotIn('MISSING GLOBAL CONSTRAINTS', result)
-        self.assertNotIn('RX', result)
-        self.assertNotIn('RY', result)
-        self.assertNotIn('RZ', result)
+        assert problems(model) == []
 
     def test_collinear_pins_warns_rotation(self):
-        """Test that 2 collinear pin supports DO trigger rotation warning."""
-        from Pynite.Analysis import _diagnose_singularity, _prepare_model
-        from scipy.sparse import lil_matrix
-
+        """Test that 2 pin supports in line leave only rotation about that line free."""
         model = self._create_basic_model()
-
-        # Create a beam with 2 pin supports in a line (can rotate about that line)
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
-
         model.add_member('M1', 'N1', 'N2', 'Steel', 'W8x31')
-
-        # 2 pin supports along X axis - can still rotate about X
         model.def_support('N1', True, True, True, False, False, False)
         model.def_support('N2', True, True, True, False, False, False)
 
-        _prepare_model(model)
-
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = _diagnose_singularity(model, K, D1_indices, sparse=True)
-
-        # SHOULD warn about RX because both pins are at same Y and Z
-        self.assertIn('RX', result)
-
-
-if __name__ == '__main__':
-    unittest.main()
+        mode, = model.diagnose().supports.rigid_body_modes
+        assert mode.startswith('Rotation about X')

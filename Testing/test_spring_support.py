@@ -4,22 +4,11 @@ MIT License
 Copyright (c) 2021 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_Spring_Supports(unittest.TestCase):
+class Test_Spring_Supports:
     ''' Tests of spring supports.'''
 
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
-        
     def test_beam_on_elastic_foundation(self):
         '''        
         Matrix Structural Analysis, 2nd Edition
@@ -69,5 +58,5 @@ class Test_Spring_Supports(unittest.TestCase):
         print(boef.members['M8'].max_moment('Mz'))
 
         # Check that results are within 5% of the expected answer
-        self.assertLess(boef.nodes['N9'].DY['Combo 1']/(-0.238) - 1, 0.05, 'Failed beam on elastic foundation test.')
-        self.assertLess(-boef.members['M8'].min_moment('Mz')/547 - 1, 0.05, 'Failed beam on elastic foundation test.')
+        assert boef.nodes['N9'].DY['Combo 1']/(-0.238) - 1 < 0.05, 'Failed beam on elastic foundation test.'
+        assert -boef.members['M8'].min_moment('Mz')/547 - 1 < 0.05, 'Failed beam on elastic foundation test.'

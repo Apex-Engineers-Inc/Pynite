@@ -5,7 +5,7 @@ properties. In a linear elastic model with Poisson's ratio held constant, displa
 proportional to E, so doubling E after the model is built must halve the displacements.
 """
 
-import pytest
+from rustest import approx, mark
 
 from Pynite import FEModel3D
 
@@ -36,7 +36,7 @@ def _max_DX(model):
     return max(node.DX['Combo 1'] for node in model.nodes.values())
 
 
-@pytest.mark.parametrize('element_type', ['Quad', 'Rect'])
+@mark.parametrize('element_type', ['Quad', 'Rect'])
 def test_material_change_after_meshing_is_used(element_type):
     """Editing a material after the elements exist changes the analysis results."""
 
@@ -49,10 +49,10 @@ def test_material_change_after_meshing_is_used(element_type):
     model.analyze_linear()
     delta_2 = _max_DX(model)
 
-    assert delta_2 == pytest.approx(delta_1/2, rel=1e-9)
+    assert delta_2 == approx(delta_1/2, rel=1e-9)
 
 
-@pytest.mark.parametrize('element_type', ['Quad', 'Rect'])
+@mark.parametrize('element_type', ['Quad', 'Rect'])
 def test_material_reassignment_is_used(element_type):
     """Assigning a different material to the elements changes the analysis results."""
 
@@ -69,7 +69,7 @@ def test_material_reassignment_is_used(element_type):
     model.analyze_linear()
     delta_2 = _max_DX(model)
 
-    assert delta_2 == pytest.approx(delta_1/2, rel=1e-9)
+    assert delta_2 == approx(delta_1/2, rel=1e-9)
 
 
 def test_shear_wall_region_material_change_is_used():
@@ -96,4 +96,4 @@ def test_shear_wall_region_material_change_is_used():
     model.analyze_linear()
     k_2 = wall.stiffness('Roof')
 
-    assert k_2 == pytest.approx(2*k_1, rel=1e-9)
+    assert k_2 == approx(2*k_1, rel=1e-9)

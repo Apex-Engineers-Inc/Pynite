@@ -12,7 +12,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ['3.11', '3.13', '3.14', '3.15']
+        # rustest needs Python 3.12 or newer, so 3.11 is supported but not tested.
+        python-version: ['3.12', '3.13', '3.14', '3.15']
         sync-args: ['--extra all']
         include:
           # Free-threaded builds. `pyvista[all]` pulls in `pyvista-validation`, which ships only a
@@ -21,7 +22,7 @@ jobs:
           - python-version: '3.14t'
             sync-args: ''
             test-env: PYTHON_GIL=0
-            pytest-args: >-
+            test-args: >-
               --ignore=Testing/test_Visualization.py --ignore=Testing/test_vtkwriter.py
               --deselect Testing/test_member_rotation.py::test_beam_rotation
               --deselect 'Testing/test_plates&quads.py::test_circular_hopper'
@@ -29,7 +30,7 @@ jobs:
           - python-version: '3.15t'
             sync-args: ''
             test-env: PYTHON_GIL=0
-            pytest-args: >-
+            test-args: >-
               --ignore=Testing/test_Visualization.py --ignore=Testing/test_vtkwriter.py
               --deselect Testing/test_member_rotation.py::test_beam_rotation
               --deselect 'Testing/test_plates&quads.py::test_circular_hopper'
@@ -59,13 +60,9 @@ jobs:
         # exit-zero treats all errors as warnings. The GitHub editor is 127 chars wide
         uv run --locked flake8 . --exclude=.venv --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
 
-    - name: Test with pytest
+    - name: Test with rustest
       run: |
-        ${{ matrix.test-env }} xvfb-run -a uv run --locked coverage run --source=Pynite -m pytest ${{ matrix.pytest-args }}
-
-    - name: Convert coverage to XML
-      run: |
-        uv run --locked coverage xml -o .coverage.xml
+        ${{ matrix.test-env }} xvfb-run -a uv run --locked rustest --cov=Pynite --cov-report=xml:.coverage.xml ${{ matrix.test-args }}
 
     - name: Build distributions
       run: uv build --no-sources

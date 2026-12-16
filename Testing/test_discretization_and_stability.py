@@ -11,7 +11,7 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import pytest
+from rustest import fixture, raises
 
 from Pynite import FEModel3D
 from Pynite.PhysMember import PhysMember
@@ -22,7 +22,7 @@ from Pynite import Analysis
 # Fixtures for common model setups
 # =============================================================================
 
-@pytest.fixture
+@fixture
 def basic_model():
     """Create a basic model with material and section defined."""
     model = FEModel3D()
@@ -31,7 +31,7 @@ def basic_model():
     return model
 
 
-@pytest.fixture
+@fixture
 def wood_model():
     """Create a model with wood material properties for wall framing tests."""
     model = FEModel3D()
@@ -379,16 +379,14 @@ class TestWoodWallFraming:
 
 
 # =============================================================================
-# Tests for disconnected node detection (via _diagnose_singularity)
+# Tests for disconnected node detection
 # =============================================================================
 
 class TestIdentifyFloatingNodes:
-    """Tests for disconnected node detection in _diagnose_singularity."""
+    """Tests for disconnected node detection in the model diagnostics."""
 
     def test_no_floating_nodes(self, basic_model):
         """Fully connected structure should have no disconnected node warnings."""
-        from scipy.sparse import lil_matrix
-
         model = basic_model
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
@@ -401,22 +399,12 @@ class TestIdentifyFloatingNodes:
         model.def_support('N3', True, True, True, True, True, True)
 
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
-        Analysis._prepare_model(model)
 
-        # Create dummy stiffness matrix for diagnostic
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = Analysis._diagnose_singularity(model, K, D1_indices, sparse=True)
-        assert 'DISCONNECTED' not in result
+        issues = model.diagnose().to_dict_list()
+        assert issues == []
 
     def test_single_floating_node(self, basic_model):
         """Completely isolated node should be identified as disconnected."""
-        from scipy.sparse import lil_matrix
-
         model = basic_model
         model.add_node('N1', 0, 0, 0)
         model.add_node('N2', 120, 0, 0)
@@ -426,22 +414,14 @@ class TestIdentifyFloatingNodes:
         model.def_support('N1', True, True, True, True, True, True)
 
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
-        Analysis._prepare_model(model)
 
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = Analysis._diagnose_singularity(model, K, D1_indices, sparse=True)
-        assert 'DISCONNECTED' in result
-        assert 'N3' in result
+        issues = model.diagnose().to_dict_list()
+        issue, = issues
+        assert 'Unconnected nodes' in issue['title']
+        assert issue['affected'] == ['N3']
 
     def test_floating_substructure(self, basic_model):
-        """Isolated substructure (member not connected to supports) should trigger singly-connected warning."""
-        from scipy.sparse import lil_matrix
-
+        """Isolated substructure (member not connected to supports) should be reported."""
         model = basic_model
 
         # Main structure with supports
@@ -457,24 +437,14 @@ class TestIdentifyFloatingNodes:
         model.add_member('M2', 'N3', 'N4', 'Steel', 'W10x30')
 
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
-        Analysis._prepare_model(model)
 
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = Analysis._diagnose_singularity(model, K, D1_indices, sparse=True)
-        # Should detect singly-connected nodes (N3 and N4 each only connected to one member)
-        assert 'SINGLY-CONNECTED' in result
-        assert 'N3' in result
-        assert 'N4' in result
+        issues = model.diagnose().to_dict_list()
+        issue, = issues
+        assert issue['title'] == 'Disconnected and unsupported structure'
+        assert set(issue['affected']) == {'N3', 'N4'}
 
     def test_floating_stud_in_wall(self, wood_model):
-        """Stud with ends off plate lines should trigger singly-connected warning."""
-        from scipy.sparse import lil_matrix
-
+        """Stud with ends off plate lines should be reported as disconnected."""
         model = wood_model
 
         # Plates
@@ -500,18 +470,11 @@ class TestIdentifyFloatingNodes:
         model.def_support('BP2', True, True, True, True, True, True)
 
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
-        Analysis._prepare_model(model)
 
-        n = 6 * len(model.nodes)
-        K = lil_matrix((n, n))
-        for i in range(n):
-            K[i, i] = 1.0
-        D1_indices = list(range(n))
-
-        result = Analysis._diagnose_singularity(model, K, D1_indices, sparse=True)
-        # S_B and S_T are singly-connected (only connected to one member)
-        assert 'SINGLY-CONNECTED' in result
-        assert 'S_B' in result or 'S_T' in result
+        issues = model.diagnose().to_dict_list()
+        issue, = issues
+        assert issue['title'] == 'Disconnected and unsupported structure'
+        assert set(issue['affected']) == {'S_B', 'S_T'}
 
 
 # =============================================================================
@@ -553,7 +516,7 @@ class TestIdentifyUnstableNodes:
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
         # This should raise an instability error
-        with pytest.raises(Exception) as exc_info:
+        with raises(Exception) as exc_info:
             model.analyze_linear(check_stability=True)
 
         # The error should mention instability
@@ -596,7 +559,7 @@ class TestImprovedErrorMessages:
         model.add_node_load('TP1', 'FY', -1000, 'Case 1')
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
-        with pytest.raises(Exception) as exc_info:
+        with raises(Exception) as exc_info:
             model.analyze_linear()
 
         error_msg = str(exc_info.value)
@@ -624,7 +587,7 @@ class TestImprovedErrorMessages:
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
         # Run with check_stability=False to trigger our improved error path
-        with pytest.raises(Exception) as exc_info:
+        with raises(Exception) as exc_info:
             model.analyze_linear(check_stability=False)
 
         error_msg = str(exc_info.value).lower()
@@ -719,11 +682,3 @@ class TestLoadDistributionAfterDiscretization:
         # First sub-member should have the point load
         first_sub = model.members['M1'].sub_members['M1a']
         assert len(first_sub.PtLoads) == 1
-
-
-# =============================================================================
-# Run tests if executed directly
-# =============================================================================
-
-if __name__ == '__main__':
-    pytest.main([__file__, '-v'])

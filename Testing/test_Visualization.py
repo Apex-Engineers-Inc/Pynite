@@ -1,4 +1,4 @@
-import pytest
+from rustest import approx, fixture, mark, raises
 import vtk
 from io import BytesIO
 from IPython.display import Image
@@ -116,11 +116,11 @@ def simple_member_model():
     return m
 
 
-@pytest.fixture(scope="module")
+@fixture(scope="module")
 def diagram_model():
     return simple_member_model()
 
-@pytest.fixture(params=["VTK", "PV"], scope="function")
+@fixture(params=["VTK", "PV"], scope="function")
 def renderer(request):
     """Yields renderers VTK and Pyvista."""
 
@@ -183,7 +183,7 @@ def test_toggle_deformed_shape(renderer):
     assert renderer.deformed_scale == 25
 
 
-@pytest.mark.parametrize("renderer_cls", [VTKRenderer, PVRenderer])
+@mark.parametrize("renderer_cls", [VTKRenderer, PVRenderer])
 def test_update_pipeline(renderer_cls):
     """Checks the update pipeline for both model types and renderers."""
     model = visual_model()
@@ -225,7 +225,7 @@ def test_annotation_size_auto_two_nodes():
     rndr = VTKRenderer(m)
 
     # Shortest distance is 10, so auto size should be 0.5
-    assert rndr.annotation_size == pytest.approx(0.5)
+    assert rndr.annotation_size == approx(0.5)
 
 
 def test_annotation_size_auto_single_node():
@@ -287,7 +287,7 @@ def test_case_combo_mutual_exclusion():
     assert rndr.case is None
 
 
-@pytest.mark.parametrize("diagram", ["Fy", "Fz", "My", "Mz", "Fx", "Tx", None])
+@mark.parametrize("diagram", ["Fy", "Fz", "My", "Mz", "Fx", "Tx", None])
 def test_member_diagrams_valid_values(diagram):
     m = minimal_model([("N1", 0, 0, 0), ("N2", 10, 0, 0)])
     rndr = VTKRenderer(m)
@@ -300,7 +300,7 @@ def test_member_diagrams_invalid_value():
     m = minimal_model([("N1", 0, 0, 0), ("N2", 10, 0, 0)])
     rndr = VTKRenderer(m)
 
-    with pytest.raises(ValueError):
+    with raises(ValueError):
         rndr.member_diagrams = "BadValue"
 
 
@@ -329,7 +329,7 @@ def test_visnode_support_fixed_and_pinned():
     assert pinned_cells > 0
 
 
-@pytest.mark.parametrize(
+@mark.parametrize(
     "support_flags",
     [
         (True, False, False, False, False, False),
@@ -402,7 +402,7 @@ def test_render_nodal_loads():
     assert renderer.GetActors().GetNumberOfItems() >= 7
 
 
-@pytest.mark.parametrize("diagram_type", ["Fy", "Fz", "My", "Mz", "Fx", "Tx"])
+@mark.parametrize("diagram_type", ["Fy", "Fz", "My", "Mz", "Fx", "Tx"])
 def test_render_member_diagrams(diagram_model, diagram_type):
     renderer = vtk.vtkRenderer()
 
@@ -424,7 +424,7 @@ def test_render_member_diagrams(diagram_model, diagram_type):
 # Screenshot coverage (updated for PVRenderer + VTKRenderer)
 # ============================================================================
 
-@pytest.mark.parametrize("path", ["BytesIO", "console"])
+@mark.parametrize("path", ["BytesIO", "console"])
 def test_screenshots(renderer, path, tmp_path):
     """
     Validate screenshot outputs for both renderer types.
@@ -518,20 +518,3 @@ def test_screenshot_interact_captures_before_finalizing(tmp_path, monkeypatch):
         f"render window was finalized before its contents were captured: {events}"
     )
     assert out_file.exists() and out_file.stat().st_size > 0
-
-
-# ============================================================================
-# Manual entry point for running tests in an IDE
-# ============================================================================
-
-if __name__ == "__main__":
-    import sys
-    args = [
-        "-v",
-        "--color=yes",
-        "--maxfail=3",
-        "--disable-warnings",
-        __file__,
-    ]
-    print("Running PyNite renderer tests directly...")
-    sys.exit(pytest.main(args))

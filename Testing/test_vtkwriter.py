@@ -1,29 +1,17 @@
 
-import unittest
+from rustest import approx, mark
 from Pynite import FEModel3D
 from Pynite.VTKWriter import VTKWriter
-import sys, tempfile
-from io import StringIO
-import pytest
+import tempfile
 import vtk
 
-class Test_VTKWriter(unittest.TestCase):
+class Test_VTKWriter:
     '''
     Tests of writing VTK Data to disk.
     This Testsuit can only check for errors when writing to disk,
     not check if the data is correct or can even be read.
     '''
 
-    def setUp(self):
-        
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
-    
     def test_nodes(self):
 
         # Create a temporary file
@@ -86,7 +74,7 @@ class Test_VTKWriter(unittest.TestCase):
             VTKWriter(model)._write_quad_data(temp_path)
 
 
-@pytest.mark.parametrize('factors, expected_force, expected_moment', [
+@mark.parametrize('factors, expected_force, expected_moment', [
     ({'D': 1.0}, (2, -12, 4), (6, 8, -2)),
     ({'D': 1.5, 'L': -0.5, 'W': 0.0}, (7, -16, 5), (7, 11, -6)),
     ({}, (0, 0, 0), (0, 0, 0)),
@@ -123,11 +111,11 @@ def test_nodal_load_combination_factors(tmp_path, factors, expected_force, expec
     # Point 0 is unloaded; point 1 must contain only the factored loads for this combination.
     for label, expected in [('F', expected_force), ('M', expected_moment)]:
         loads = data.GetArray(f'Loads {label} - Test')
-        assert loads.GetTuple3(0) == pytest.approx((0, 0, 0))
-        assert loads.GetTuple3(1) == pytest.approx(expected)
+        assert loads.GetTuple3(0) == approx((0, 0, 0))
+        assert loads.GetTuple3(1) == approx(expected)
 
 
-@pytest.mark.parametrize('combos', [{'Service': 1.0}, {'Service': 1.0, 'Strength': 1.5}])
+@mark.parametrize('combos', [{'Service': 1.0}, {'Service': 1.0, 'Strength': 1.5}])
 def test_nodal_displacements_per_combination(tmp_path, combos):
     """Keep separately named displacement arrays for each load combination."""
     model = FEModel3D()
@@ -151,8 +139,8 @@ def test_nodal_displacements_per_combination(tmp_path, combos):
     reader.Update()
     data = reader.GetOutput().GetPointData()
     for combo, factor in combos.items():
-        assert model.nodes['B'].DY[combo] == pytest.approx(-0.09 * factor)
+        assert model.nodes['B'].DY[combo] == approx(-0.09 * factor)
         displacements = data.GetArray(f'Displacements D - {combo}')
         assert displacements is not None
-        assert displacements.GetTuple3(0) == pytest.approx((0, 0, 0))
-        assert displacements.GetTuple3(1) == pytest.approx((0, -0.09 * factor, 0))
+        assert displacements.GetTuple3(0) == approx((0, 0, 0))
+        assert displacements.GetTuple3(1) == approx((0, -0.09 * factor, 0))

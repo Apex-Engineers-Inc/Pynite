@@ -1,6 +1,6 @@
 from Pynite import FEModel3D
 import numpy as np
-import pytest
+from rustest import approx, mark
 
 
 def test_spring_elements():
@@ -82,7 +82,7 @@ def test_nodal_springs():
     assert model.nodes['N1'].RY['Combo 1'] == -1, 'Faied nodal spring displacement test in RY direction.'
     assert model.nodes['N1'].RZ['Combo 1'] == -1, 'Faied nodal spring displacement test in RZ direction.'
 
-@pytest.mark.parametrize('analyze_first', [False, True])
+@mark.parametrize('analyze_first', [False, True])
 def test_delete_node_removes_connected_springs(analyze_first):
     """Remove springs at either end of a deleted node and preserve an unrelated spring."""
     model = FEModel3D()
@@ -95,14 +95,14 @@ def test_delete_node_removes_connected_springs(analyze_first):
     model.add_node_load('C', 'FX', 10)
     if analyze_first:
         model.analyze_linear()
-        assert model.nodes['C'].DX['Combo 1'] == pytest.approx(10 / 150)
+        assert model.nodes['C'].DX['Combo 1'] == approx(10 / 150)
 
     # B is the j-node of AB and the i-node of BC; AC must remain usable.
     model.delete_node('B')
     assert set(model.springs) == {'AC'}
     model.analyze_linear()
-    assert model.nodes['C'].DX['Combo 1'] == pytest.approx(10 / 100)
-    assert model.nodes['A'].RxnFX['Combo 1'] == pytest.approx(-10)
+    assert model.nodes['C'].DX['Combo 1'] == approx(10 / 100)
+    assert model.nodes['A'].RxnFX['Combo 1'] == approx(-10)
 
 
 if __name__ == '__main__':

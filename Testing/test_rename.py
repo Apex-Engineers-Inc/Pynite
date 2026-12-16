@@ -1,11 +1,11 @@
 """Tests for renaming model objects without overwriting existing names."""
 
-import pytest
+from rustest import approx, mark
 
 from Pynite import FEModel3D
 
 
-@pytest.mark.parametrize('kind, prefix', [
+@mark.parametrize('kind, prefix', [
     ('nodes', 'N'), ('springs', 'S'), ('members', 'M'),
     ('plates', 'P'), ('quads', 'Q'),
 ])
@@ -51,5 +51,5 @@ def test_renamed_spring_model_still_solves():
 
     model.rename()
     model.analyze_linear()
-    assert model.nodes['N2'].DX['Combo 1'] == pytest.approx(0.1)
-    assert model.nodes['N1'].RxnFX['Combo 1'] == pytest.approx(-10)
+    assert model.nodes['N2'].DX['Combo 1'] == approx(0.1)
+    assert model.nodes['N1'].RxnFX['Combo 1'] == approx(-10)

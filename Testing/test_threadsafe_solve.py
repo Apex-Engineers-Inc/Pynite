@@ -11,7 +11,7 @@ heap corruption, or access violations):
    scipy >= 1.18.1 (and solving sequentially on older scipy).
 
 The stress tests run in a child process with PYTHON_GIL=0 so a crash fails one test with its
-exit code instead of killing pytest, and so they still race when pytest itself runs with
+exit code instead of killing the test run, and so they still race when the runner itself runs with
 PYTHON_GIL=1. They need a free-threaded build to race at all.
 """
 
@@ -22,7 +22,7 @@ import sysconfig
 import textwrap
 
 import numpy as np
-import pytest
+from rustest import mark
 
 from Pynite import FEModel3D
 from Pynite.ParallelUtils import superlu_solve_is_thread_safe
@@ -32,7 +32,7 @@ fem_module = sys.modules['Pynite.FEModel3D']
 
 STRESS_SECONDS = 10
 
-free_threaded_build = pytest.mark.skipif(
+free_threaded_build = mark.skipif(
     not sysconfig.get_config_var('Py_GIL_DISABLED'),
     reason='needs a free-threaded (3.13t+) build to run solves truly in parallel',
 )
@@ -150,7 +150,7 @@ def test_parallel_and_sequential_solves_match(monkeypatch):
     assert np.abs(results[True, False]).max() > 0
 
 
-@pytest.mark.parametrize('version, safe', [
+@mark.parametrize('version, safe', [
     ('1.17.1', False), ('1.18.0', False), ('1.18.1', True), ('1.19.0.dev0+abc', True),
     ('2.0.0rc1', True), ('nonsense', False),
 ])

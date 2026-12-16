@@ -4,21 +4,11 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
+from rustest import approx
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_2D_Frame(unittest.TestCase):
+class Test_2D_Frame:
     ''' Tests of analyzing 2D frames. '''
-
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
 
     def test_XY_gravity_load(self):
 
@@ -63,7 +53,6 @@ class Test_2D_Frame(unittest.TestCase):
         # Analyze the model
         frame.analyze()
 
-        # subTest context manager prints which portion fails, if any
         correct_values = [('N1', {'RxnFX': 11.6877,
                                   'RxnFY': 30,
                                   'RxnMZ': -1810.0745}),
@@ -72,13 +61,12 @@ class Test_2D_Frame(unittest.TestCase):
                                   'RxnMZ': 1810.0745})]
 
         for name, values in correct_values:
-            with self.subTest(node=name):
-                node = frame.nodes[name]
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(node.RxnFX['Combo 1']/values['RxnFX'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnFY['Combo 1']/values['RxnFY'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnMZ['Combo 1']/values['RxnMZ'], 1.0, 2)
+            node = frame.nodes[name]
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            assert node.RxnFX['Combo 1']/values['RxnFX'] == approx(1.0, abs=0.005), name
+            assert node.RxnFY['Combo 1']/values['RxnFY'] == approx(1.0, abs=0.005), name
+            assert node.RxnMZ['Combo 1']/values['RxnMZ'] == approx(1.0, abs=0.005), name
 
     def test_XY_member_ptload(self):
         frame = FEModel3D()
@@ -116,7 +104,7 @@ class Test_2D_Frame(unittest.TestCase):
 
         # Update the expected value to an appropriate precision
         expected_RZ = 0.00022794540510395617
-        self.assertAlmostEqual(calculated_RZ/expected_RZ, 1.0, 2)
+        assert calculated_RZ/expected_RZ == approx(1.0, abs=0.005)
 
     def test_YZ_gravity_load(self):
         # A First Course in the Finite Element Method, 4th Edition
@@ -159,7 +147,6 @@ class Test_2D_Frame(unittest.TestCase):
         # Analyze the model
         frame.analyze()
 
-        # subTest context manager prints which portion fails, if any
         # Check reactions at N1 and N6
         correct_reactions = [('N1', {'RxnFZ': 11.6877,
                                      'RxnFY': 30,
@@ -168,13 +155,12 @@ class Test_2D_Frame(unittest.TestCase):
                                      'RxnFY': 30,
                                      'RxnMX': -1810.0745})]
         for name, values in correct_reactions:
-            with self.subTest(node=name):
-                node = frame.nodes[name]
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(node.RxnFZ['Combo 1']/values['RxnFZ'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnFY['Combo 1']/values['RxnFY'], 1.0, 2)
-                self.assertAlmostEqual(node.RxnMX['Combo 1']/values['RxnMX'], 1.0, 2)
+            node = frame.nodes[name]
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            assert node.RxnFZ['Combo 1']/values['RxnFZ'] == approx(1.0, abs=0.005), name
+            assert node.RxnFY['Combo 1']/values['RxnFY'] == approx(1.0, abs=0.005), name
+            assert node.RxnMX['Combo 1']/values['RxnMX'] == approx(1.0, abs=0.005), name
 
         # Check displacements at N3 and N4
         correct_displacements = [('N3', {'DY': -6.666757,
@@ -182,12 +168,11 @@ class Test_2D_Frame(unittest.TestCase):
                                  ('N4', {'DY': -6.666757,
                                          'RX': -0.032})]
         for name, values in correct_displacements:
-            with self.subTest(node=name):
-                node = frame.nodes[name]
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(node.DY['Combo 1']/values['DY'], 1.0, 2)
-                self.assertAlmostEqual(node.RX['Combo 1']/values['RX'], 1.0, 2)
+            node = frame.nodes[name]
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            assert node.DY['Combo 1']/values['DY'] == approx(1.0, abs=0.005), name
+            assert node.RX['Combo 1']/values['RX'] == approx(1.0, abs=0.005), name
 
     def test_XZ_ptload(self):
         # A simply supported beam with a point load.
@@ -219,11 +204,10 @@ class Test_2D_Frame(unittest.TestCase):
         correct_reactions = [('N1', -2.5),
                              ('N2', -2.5)]
         for node_name, rxn in correct_reactions:
-            with self.subTest(node=node_name):
-                calculated_reaction = SimpleBeam.nodes[node_name].RxnFY['Combo 1']
-                # Two decimal place accuracy requires +/-0.5% accuracy
-                # one decimal place requires +/-5%
-                self.assertAlmostEqual(calculated_reaction/rxn, 1.0, 2)
+            calculated_reaction = SimpleBeam.nodes[node_name].RxnFY['Combo 1']
+            # Two decimal place accuracy requires +/-0.5% accuracy
+            # one decimal place requires +/-5%
+            assert calculated_reaction/rxn == approx(1.0, abs=0.005), node_name
 
     def test_Kassimali_3_35(self):
         """
@@ -282,7 +266,7 @@ class Test_2D_Frame(unittest.TestCase):
         # 10% and 7% respectively. That seems like it's a little big to be a rounding error alone.
         # Likely the finite element method is a little more accurate than the simplified method
         # Kassimali uses.
-        self.assertLess(abs(frame.nodes['A'].RxnFZ['Combo 1']/AZ - 1), 0.1)
-        self.assertLess(abs(frame.nodes['A'].RxnFX['Combo 1']/AX - 1), 0.05)
-        self.assertLess(abs(frame.nodes['B'].RxnFZ['Combo 1']/BZ - 1), 0.7)
-        self.assertLess(abs(frame.nodes['B'].RxnFX['Combo 1']/BX - 1), 0.05)
+        assert abs(frame.nodes['A'].RxnFZ['Combo 1']/AZ - 1) < 0.1
+        assert abs(frame.nodes['A'].RxnFX['Combo 1']/AX - 1) < 0.05
+        assert abs(frame.nodes['B'].RxnFZ['Combo 1']/BZ - 1) < 0.7
+        assert abs(frame.nodes['B'].RxnFX['Combo 1']/BX - 1) < 0.05

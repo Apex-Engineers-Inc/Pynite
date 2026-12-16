@@ -23,7 +23,7 @@ extend-ignore =
 exclude =
     .github,
     .ipynb_checkpoints,
-    .pytest_cache,
+    .rustest_cache,
     .vscode,
     .Archived,
     build,

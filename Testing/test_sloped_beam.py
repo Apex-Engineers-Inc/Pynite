@@ -4,21 +4,11 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
+from rustest import approx
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_2D_Frame(unittest.TestCase):
+class Test_2D_Frame:
     ''' Tests of analyzing 2D frames. '''
-
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
 
     def test_sloped_beam(self):
         """
@@ -71,5 +61,5 @@ class Test_2D_Frame(unittest.TestCase):
         RY2 = beam.nodes['N2'].RxnFY['1.4D']
 
         # Check the result
-        self.assertAlmostEqual(RY1/(1.4*5), 1, 2)
-        self.assertAlmostEqual(RY2/(1.4*5), 1, 2)
+        assert RY1/(1.4*5) == approx(1, abs=0.005)
+        assert RY2/(1.4*5) == approx(1, abs=0.005)

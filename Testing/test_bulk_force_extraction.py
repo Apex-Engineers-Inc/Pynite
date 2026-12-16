@@ -8,7 +8,7 @@ results that match:
 3. Results across various loading conditions
 """
 
-import pytest
+from rustest import approx
 import numpy as np
 from numpy.testing import assert_allclose
 from Pynite import FEModel3D
@@ -79,12 +79,12 @@ class TestSimplySuportedBeamAnalytical:
         M_max_analytical = abs(w) * L**2 / 8
         M_max_computed = np.max(np.abs(moment))
 
-        assert M_max_computed == pytest.approx(M_max_analytical, rel=1e-5), \
+        assert M_max_computed == approx(M_max_analytical, rel=1e-5), \
             "Max moment does not match wL^2/8"
 
         # Verify shear at supports and midspan
-        assert np.abs(shear[0]) == pytest.approx(abs(w) * L / 2, rel=1e-5)
-        assert shear[n_points // 2] == pytest.approx(0, abs=1e-5)
+        assert np.abs(shear[0]) == approx(abs(w) * L / 2, rel=1e-5)
+        assert shear[n_points // 2] == approx(0, abs=1e-5)
 
     def test_point_load_at_midspan(self):
         """
@@ -133,7 +133,7 @@ class TestSimplySuportedBeamAnalytical:
         # Verify max moment magnitude = |P|*L/4
         M_max_analytical = abs(P) * L / 4
         M_max_computed = np.max(np.abs(bulk_results['Mz'][0, :]))
-        assert M_max_computed == pytest.approx(M_max_analytical, rel=1e-3)
+        assert M_max_computed == approx(M_max_analytical, rel=1e-3)
 
     def test_cantilever_with_end_load(self):
         """
@@ -668,7 +668,7 @@ class TestContinuousBeams:
 
         # Verify moment magnitude at interior support (end of M1)
         moment_at_support = bulk_results1['Mz'][0, -1]
-        assert abs(moment_at_support) == pytest.approx(M_middle_support_mag, rel=0.01), \
+        assert abs(moment_at_support) == approx(M_middle_support_mag, rel=0.01), \
             f"Moment magnitude at interior support: expected {M_middle_support_mag}, got {abs(moment_at_support)}"
 
         # Verify max span moment has opposite sign from support moment (sagging vs hogging)
@@ -679,7 +679,7 @@ class TestContinuousBeams:
 
         # Verify shear magnitude at end support
         shear_at_start = abs(bulk_results1['Fy'][0, 0])
-        assert shear_at_start == pytest.approx(R_end, rel=0.01), \
+        assert shear_at_start == approx(R_end, rel=0.01), \
             f"Shear at end support: expected {R_end}, got {shear_at_start}"
 
         # Test second span (M2) for symmetry
@@ -692,7 +692,7 @@ class TestContinuousBeams:
 
         # Moment magnitude at start of M2 should match moment at end of M1 (continuity)
         moment_at_support2 = bulk_results2['Mz'][0, 0]
-        assert abs(moment_at_support2) == pytest.approx(abs(moment_at_support), rel=0.01), \
+        assert abs(moment_at_support2) == approx(abs(moment_at_support), rel=0.01), \
             f"Moment continuity at interior support: {moment_at_support} vs {moment_at_support2}"
 
     def test_two_span_point_load_center(self):
@@ -749,13 +749,13 @@ class TestContinuousBeams:
 
         # Verify moment magnitude at interior support
         moment_at_support = bulk_results['Mz'][0, -1]
-        assert abs(moment_at_support) == pytest.approx(M_middle_support_mag, rel=0.02), \
+        assert abs(moment_at_support) == approx(M_middle_support_mag, rel=0.02), \
             f"Moment magnitude at interior support: expected {M_middle_support_mag}, got {abs(moment_at_support)}"
 
         # Verify moment magnitude under load (at midpoint)
         midpoint_idx = n_points // 2
         moment_under_load = bulk_results['Mz'][0, midpoint_idx]
-        assert abs(moment_under_load) == pytest.approx(M_under_load_mag, rel=0.02), \
+        assert abs(moment_under_load) == approx(M_under_load_mag, rel=0.02), \
             f"Moment magnitude under load: expected {M_under_load_mag}, got {abs(moment_under_load)}"
 
         # Test second span (should have no load, only moments from continuity)
@@ -766,8 +766,8 @@ class TestContinuousBeams:
         assert_allclose(bulk_results2['Mz'][0, :], trad_moment2[1], rtol=1e-6)
 
         # Moment should vary linearly from support moment to ~0 in span 2
-        assert abs(bulk_results2['Mz'][0, 0]) == pytest.approx(M_middle_support_mag, rel=0.02)
-        assert abs(bulk_results2['Mz'][0, -1]) == pytest.approx(0, abs=0.1)
+        assert abs(bulk_results2['Mz'][0, 0]) == approx(M_middle_support_mag, rel=0.02)
+        assert abs(bulk_results2['Mz'][0, -1]) == approx(0, abs=0.1)
 
     def test_three_span_uniform_load(self):
         """
@@ -833,14 +833,14 @@ class TestContinuousBeams:
         member1 = model.members['M1']
         bulk_results1 = member1.get_all_forces_array(['1.0D'], n_points)
         moment_at_first_interior = bulk_results1['Mz'][0, -1]
-        assert abs(moment_at_first_interior) == pytest.approx(M_interior_support_mag, rel=0.02), \
+        assert abs(moment_at_first_interior) == approx(M_interior_support_mag, rel=0.02), \
             f"Moment magnitude at first interior support: expected {M_interior_support_mag}, got {abs(moment_at_first_interior)}"
 
         # Verify center span moments magnitude (both ends should be at interior supports)
         member2 = model.members['M2']
         bulk_results2 = member2.get_all_forces_array(['1.0D'], n_points)
-        assert abs(bulk_results2['Mz'][0, 0]) == pytest.approx(M_interior_support_mag, rel=0.02)
-        assert abs(bulk_results2['Mz'][0, -1]) == pytest.approx(M_interior_support_mag, rel=0.02)
+        assert abs(bulk_results2['Mz'][0, 0]) == approx(M_interior_support_mag, rel=0.02)
+        assert abs(bulk_results2['Mz'][0, -1]) == approx(M_interior_support_mag, rel=0.02)
 
         # Center span moment should have opposite sign from support moments
         center_span_midpoint = bulk_results2['Mz'][0, n_points // 2]
@@ -908,7 +908,7 @@ class TestContinuousBeams:
         # Moments should be continuous at interior support
         moment_end_span1 = bulk1['Mz'][0, -1]
         moment_start_span2 = bulk2['Mz'][0, 0]
-        assert moment_end_span1 == pytest.approx(moment_start_span2, rel=0.001), \
+        assert moment_end_span1 == approx(moment_start_span2, rel=0.001), \
             f"Moment discontinuity at interior support: {moment_end_span1} vs {moment_start_span2}"
 
         # Interior support should have non-zero moment (hogging behavior)
@@ -965,17 +965,17 @@ class TestContinuousBeams:
 
         # Verify moment magnitude at fixed end
         moment_at_fixed = bulk_results['Mz'][0, 0]
-        assert abs(moment_at_fixed) == pytest.approx(M_fixed_end_mag, rel=0.01), \
+        assert abs(moment_at_fixed) == approx(M_fixed_end_mag, rel=0.01), \
             f"Moment magnitude at fixed end: expected {M_fixed_end_mag}, got {abs(moment_at_fixed)}"
 
         # Verify moment at pinned end is zero
         moment_at_pinned = bulk_results['Mz'][0, -1]
-        assert abs(moment_at_pinned) == pytest.approx(0, abs=0.01), \
+        assert abs(moment_at_pinned) == approx(0, abs=0.01), \
             f"Moment at pinned end should be zero, got {moment_at_pinned}"
 
         # Verify shear magnitude at pinned end (reaction)
         shear_at_pinned = abs(bulk_results['Fy'][0, -1])
-        assert shear_at_pinned == pytest.approx(R_pinned, rel=0.01), \
+        assert shear_at_pinned == approx(R_pinned, rel=0.01), \
             f"Shear at pinned end: expected {R_pinned}, got {shear_at_pinned}"
 
         # Verify moment changes sign along the span (fixed end vs mid-span)

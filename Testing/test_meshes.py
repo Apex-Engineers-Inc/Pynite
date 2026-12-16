@@ -1,10 +1,10 @@
 from Pynite import FEModel3D
 from math import isclose
-import pytest
+from rustest import approx, mark
 
 
-@pytest.mark.parametrize('element_type', ['Quad', 'Rect'])
-@pytest.mark.parametrize('method, direction, extreme', [
+@mark.parametrize('element_type', ['Quad', 'Rect'])
+@mark.parametrize('method, direction, extreme', [
     ('max_shear', 'Qy', max), ('min_shear', 'Qy', min),
     ('max_moment', 'My', max), ('min_moment', 'My', min),
     ('max_membrane', 'Sxy', max), ('min_membrane', 'Sxy', min),
@@ -34,8 +34,8 @@ def test_mesh_result_combo_tags(element_type, method, direction, extreme):
     negative = query(direction, 'Negative')
     assert max(abs(positive), abs(negative)) > 1e-6
     expected = extreme(positive, negative)
-    assert query(direction, ['ULS']) == pytest.approx(expected)
-    assert query(direction, ['Missing', 'ULS']) == pytest.approx(expected)
+    assert query(direction, ['ULS']) == approx(expected)
+    assert query(direction, ['Missing', 'ULS']) == approx(expected)
     assert query(direction, ['Missing']) == 0.0
     assert query(direction, []) == 0.0
 

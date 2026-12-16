@@ -4,23 +4,12 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
-import pytest
+from rustest import approx, mark, raises
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class TestLoads(unittest.TestCase):
+class TestLoads:
     ''' Tests of member axial loads.'''
 
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
-    
     def test_member_self_weight(self):
 
         cont_beam = FEModel3D()
@@ -37,8 +26,8 @@ class TestLoads(unittest.TestCase):
         cont_beam.add_load_combo('D', {'D':1.0})
         cont_beam.analyze()
         for member in cont_beam.members.values():
-            self.assertAlmostEqual(member.DistLoads[0][1], 0.034, 4)
-            self.assertAlmostEqual(member.DistLoads[0][2], 0.034, 4)
+            assert member.DistLoads[0][1] == approx(0.034, abs=0.00005)
+            assert member.DistLoads[0][2] == approx(0.034, abs=0.00005)
 
     def test_member_self_weight_local_direction(self):
         '''
@@ -55,16 +44,13 @@ class TestLoads(unittest.TestCase):
         # Test local directions
         local_directions = ['Fx', 'Fy', 'Fz']
         for direction in local_directions:
-            with self.assertRaises(ValueError, msg=f"Local direction '{direction}' should raise ValueError"):
+            with raises(ValueError):
                 model.add_member_self_weight(global_direction=direction, factor=1, case='D')
 
         # Global directions should not raise a ValueError
         global_directions = ['FX', 'FY', 'FZ']
         for direction in global_directions:
-            try:
-                model.add_member_self_weight(global_direction=direction, factor=1, case='D')
-            except ValueError:
-                self.fail(f"add_member_self_weight raised ValueError unexpectedly with global direction {direction}.")
+            model.add_member_self_weight(global_direction=direction, factor=1, case='D')
 
     def test_axial_distributed_load(self):
 
@@ -106,9 +92,8 @@ class TestLoads(unittest.TestCase):
         # print('M1 Fixed End Reaction Vector: ', Beam.members['M1'].fer())
         # Reactions
         for node_name in ('N1', 'N2'):
-            with self.subTest(node=node_name):
-                rxn = Beam.nodes[node_name].RxnFX['Combo 1']
-                self.assertAlmostEqual(rxn/-25.0, 1.0, 2)
+            rxn = Beam.nodes[node_name].RxnFX['Combo 1']
+            assert rxn/-25.0 == approx(1.0, abs=0.005), node_name
 
     def test_dist_load_zero_length_rejected(self):
         '''
@@ -123,18 +108,15 @@ class TestLoads(unittest.TestCase):
         model.add_section('Section', 10/12**2, 23.3/12**4, 340/12**4, 0.569/12**4)
         model.add_member('M1', 'N1', 'N2', 'Steel', 'Section')
 
-        with self.assertRaises(ValueError):
+        with raises(ValueError):
             model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=5.0, x2=5.0)
 
         # A load with a reversed interval should also be rejected
-        with self.assertRaises(ValueError):
+        with raises(ValueError):
             model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=6.0, x2=5.0)
 
         # A valid load should still be accepted
-        try:
-            model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=2.0, x2=8.0)
-        except ValueError:
-            self.fail("add_member_dist_load raised ValueError unexpectedly for a valid interval.")
+        model.add_member_dist_load('M1', 'Fy', -1.0, -2.0, x1=2.0, x2=8.0)
 
     def test_load_cases_include_shear_wall_helper_loads(self):
 
@@ -145,8 +127,8 @@ class TestLoads(unittest.TestCase):
         model.shear_walls['SW1'].add_shear('Level 1', 100, case='SW_Lateral')
         model.shear_walls['SW1'].add_axial('Level 1', 50, case='SW_Axial')
 
-        self.assertIn('SW_Lateral', model.load_cases)
-        self.assertIn('SW_Axial', model.load_cases)
+        assert 'SW_Lateral' in model.load_cases
+        assert 'SW_Axial' in model.load_cases
 
     def test_load_cases_include_mat_foundation_helper_loads(self):
 
@@ -157,11 +139,11 @@ class TestLoads(unittest.TestCase):
                                  thickness=1, material_name='Concrete', ks=100)
         model.mats['MAT1'].add_mat_pt_load([5, 5], 'FY', -25, case='MAT_Point')
 
-        self.assertIn('MAT_Point', model.load_cases)
+        assert 'MAT_Point' in model.load_cases
 
 
-@pytest.mark.parametrize('generated', [False, True])
-@pytest.mark.parametrize('helper_type', ['wall', 'mat'])
+@mark.parametrize('generated', [False, True])
+@mark.parametrize('helper_type', ['wall', 'mat'])
 def test_delete_loads_clears_helper_loads(helper_type, generated):
     model = FEModel3D()
     model.add_material('Concrete', 3605, 1440, 0.17, 0.145)
@@ -195,4 +177,4 @@ def test_delete_loads_clears_helper_loads(helper_type, generated):
     for direction, expected in [('FX', 7 if helper_type == 'wall' else 0), ('FY', -11)]:
         total = sum(load[1] for node in model.nodes.values()
                     for load in node.NodeLoads if load[0] == direction)
-        assert total == pytest.approx(expected)
+        assert total == approx(expected)

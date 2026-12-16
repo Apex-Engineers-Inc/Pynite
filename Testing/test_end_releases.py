@@ -4,21 +4,11 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
+from rustest import approx
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_End_Release(unittest.TestCase):
+class Test_End_Release:
     ''' Test member end releases. '''
-
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
 
     def test_end_release_Rz(self):
         
@@ -52,4 +42,4 @@ class Test_End_Release(unittest.TestCase):
         calculated_moment = myModel.members['M1'].min_moment('Mz')
         expected_moment = -0.5*(10*12)**2/8
         
-        self.assertAlmostEqual(calculated_moment, expected_moment)
+        assert calculated_moment == approx(expected_moment, abs=5e-8)

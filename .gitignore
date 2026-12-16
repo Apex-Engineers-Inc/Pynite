@@ -19,3 +19,5 @@ wxTableBases.py
 .env
 apps/*
 References/
+.rustest_cache/
+.coverage.xml

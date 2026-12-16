@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING
 from dataclasses import dataclass, field
 from enum import Enum
 from collections import defaultdict
+from copy import copy
 
 if TYPE_CHECKING:
     from Pynite.FEModel3D import FEModel3D
+    from Pynite.PhysMember import PhysMember
     from numpy import float64
     from numpy.typing import NDArray
 
@@ -351,6 +353,18 @@ class ModelDiagnostics:
         self._connectivity: ConnectivityInfo | None = None
         self._supports: SupportInfo | None = None
         self._geometric_rotation_restraint: dict[str, bool] = {}
+        self._member_nodes: dict[str, set[str]] = {}  # Filled in by `_analyze_connectivity`
+
+    @staticmethod
+    def _nodes_along(member: PhysMember) -> set[str]:
+        """Names of every node a member connects to. Analysis joins a member to all the nodes along it,
+        not just its end nodes, so a stud can land anywhere on a plate."""
+        split = copy(member)  # `descritize` replaces the sub-members, which hold a solved model's results
+        split.descritize()
+        nodes = {member.i_node.name, member.j_node.name}
+        for sub_member in split.sub_members.values():
+            nodes.update((sub_member.i_node.name, sub_member.j_node.name))
+        return nodes
 
     def run_full_diagnosis(self) -> DiagnosticReport:
         """
@@ -437,6 +451,8 @@ class ModelDiagnostics:
         - Disconnected components (separate parts of the structure)
         - Floating nodes (nodes not connected to any element)
         """
+        self._member_nodes = {name: self._nodes_along(member) for name, member in self.model.members.items()}
+
         if len(self.model.nodes) == 0:
             return
 
@@ -448,10 +464,10 @@ class ModelDiagnostics:
             uf.find(node_name)
 
         # Connect nodes via members
-        for member in self.model.members.values():
-            uf.union(member.i_node.name, member.j_node.name)
-            connected_nodes.add(member.i_node.name)
-            connected_nodes.add(member.j_node.name)
+        for name, member in self.model.members.items():
+            for node_name in self._member_nodes[name]:
+                uf.union(member.i_node.name, node_name)
+            connected_nodes |= self._member_nodes[name]
 
         # Connect nodes via springs
         for spring in self.model.springs.values():
@@ -901,11 +917,7 @@ class ModelDiagnostics:
 
     def _get_connected_members(self, node_name: str) -> list[str]:
         """Get list of member names connected to a node."""
-        connected = []
-        for member in self.model.members.values():
-            if member.i_node.name == node_name or member.j_node.name == node_name:
-                connected.append(member.name)
-        return connected
+        return [name for name, nodes in self._member_nodes.items() if node_name in nodes]
 
     def _check_geometry(self) -> None:
         """
@@ -1101,15 +1113,9 @@ class ModelDiagnostics:
         # Build node connectivity map
         node_connections: dict[str, list[str]] = defaultdict(list)
 
-        for member_name, member in self.model.members.items():
-            if hasattr(member, 'sub_members') and member.sub_members:
-                for sub_member in member.sub_members.values():
-                    node_connections[sub_member.i_node.name].append(f"member:{member_name}")
-                    node_connections[sub_member.j_node.name].append(f"member:{member_name}")
-                    break  # Only count connectivity once per physical member
-            elif hasattr(member, 'i_node'):
-                node_connections[member.i_node.name].append(f"member:{member_name}")
-                node_connections[member.j_node.name].append(f"member:{member_name}")
+        for member_name, nodes in self._member_nodes.items():
+            for node_name in nodes:
+                node_connections[node_name].append(f"member:{member_name}")
 
         for spring_name, spring in self.model.springs.items():
             node_connections[spring.i_node.name].append(f"spring:{spring_name}")

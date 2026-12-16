@@ -4,21 +4,11 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import unittest
+from rustest import approx
 from Pynite import FEModel3D
-import sys
-from io import StringIO
 
-class Test_End_Release(unittest.TestCase):
+class Test_End_Release:
     ''' Test torsion loads. '''
-
-    def setUp(self):
-        # Suppress printed output temporarily
-        sys.stdout = StringIO()
-
-    def tearDown(self):
-        # Reset the print function to normal
-        sys.stdout = sys.__stdout__
 
     def test_member_torque_load(self):
         TorqueBeam = FEModel3D()
@@ -40,19 +30,14 @@ class Test_End_Release(unittest.TestCase):
         TorqueBeam.analyze(check_statics=True)
         # Support reactions (around local x axis) at each end
         left_Rxn = TorqueBeam.nodes['N1'].RxnMX['Combo 1']
-        # subTest context manager prints which portion fails, if any
-        with self.subTest(left_Rxn=left_Rxn):
-            self.assertAlmostEqual(left_Rxn, -6.07, 2)
+        assert left_Rxn == approx(-6.07, abs=0.005), 'left_Rxn'
 
         right_Rxn = TorqueBeam.nodes['N2'].RxnMX['Combo 1']
-        with self.subTest(right_Rxn=right_Rxn):
-            self.assertAlmostEqual(right_Rxn, -8.93, 2)
+        assert right_Rxn == approx(-8.93, abs=0.005), 'right_Rxn'
 
         # Max/min torques on the beam
         max_torque = TorqueBeam.members['M1'].max_torque()
-        with self.subTest(max_torque=max_torque):
-            self.assertAlmostEqual(max_torque, 8.93, 2)
+        assert max_torque == approx(8.93, abs=0.005), 'max_torque'
 
         min_torque = TorqueBeam.members['M1'].min_torque()
-        with self.subTest(min_torque=min_torque):
-            self.assertAlmostEqual(min_torque, -6.07, 2)
+        assert min_torque == approx(-6.07, abs=0.005), 'min_torque'
