@@ -117,8 +117,7 @@ uv run --locked rustest
 The test runner is [rustest](https://github.com/Apex-Engineers-Inc/rustest), which needs Python 3.12
 or newer. Write tests with plain `assert` and the helpers in `rustest` (`approx`, `raises`, `fixture`,
 `mark`), not `unittest`: rustest 1.1.0 ignores failures inside `self.subTest()`, so those tests always
-pass. Some older tests still `import pytest`. rustest provides that module, and pytest itself is not
-installed.
+pass. pytest is not used or installed.
 
 ## Linting
 

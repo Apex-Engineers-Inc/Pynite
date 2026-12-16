@@ -2,7 +2,7 @@
 Tests for modal analysis functionality in Pynite
 """
 
-import pytest
+from rustest import mark
 import numpy as np
 from Pynite import FEModel3D
 
@@ -214,7 +214,7 @@ def test_lumped_vs_consistent_mass():
     # Typically within 10-20% for fundamental frequency
     assert 0.8 < ratio < 1.2
 
-@pytest.mark.parametrize("num_modes", [1, 3, 5])
+@mark.parametrize("num_modes", [1, 3, 5])
 def test_different_mode_counts(num_modes):
     """Test that different numbers of modes can be requested"""
 

@@ -1,5 +1,5 @@
 """
-Simple test for mesh regeneration behavior (no pytest required).
+Simple test for mesh regeneration behavior.
 """
 
 import sys

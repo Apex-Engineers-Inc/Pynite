@@ -16,7 +16,7 @@ Test Categories:
 Reference: Roark's Formulas for Stress and Strain, 8th Edition
 """
 
-import pytest
+from rustest import approx
 import numpy as np
 from numpy.testing import assert_allclose
 from Pynite import FEModel3D
@@ -73,22 +73,22 @@ class TestSimplySupportedBeams:
         moment = forces['Mz'][0, :]
 
         # Verify shear varies linearly and passes through zero at midspan
-        assert abs(shear[n_points//2]) == pytest.approx(0, abs=1e-6)
+        assert abs(shear[n_points//2]) == approx(0, abs=1e-6)
 
         # Shear at ends should have magnitude wL/2
-        assert abs(shear[0]) == pytest.approx(w * L / 2, rel=1e-4)
-        assert abs(shear[-1]) == pytest.approx(w * L / 2, rel=1e-4)
+        assert abs(shear[0]) == approx(w * L / 2, rel=1e-4)
+        assert abs(shear[-1]) == approx(w * L / 2, rel=1e-4)
 
         # Shear should change sign across midspan
         assert shear[0] * shear[-1] < 0
 
         # Max moment magnitude at midspan: wL²/8
         M_max = w * L**2 / 8
-        assert np.max(np.abs(moment)) == pytest.approx(M_max, rel=1e-4)
+        assert np.max(np.abs(moment)) == approx(M_max, rel=1e-4)
 
         # Moment at ends should be zero
-        assert abs(moment[0]) == pytest.approx(0, abs=0.01)
-        assert abs(moment[-1]) == pytest.approx(0, abs=0.01)
+        assert abs(moment[0]) == approx(0, abs=0.01)
+        assert abs(moment[-1]) == approx(0, abs=0.01)
 
     def test_point_load_midspan(self):
         """
@@ -117,13 +117,13 @@ class TestSimplySupportedBeams:
         shear_left = member.shear('Fy', L/2 - 0.01, '1.0D')
         shear_right = member.shear('Fy', L/2 + 0.01, '1.0D')
 
-        assert abs(shear_left) == pytest.approx(abs(P)/2, rel=1e-3)
-        assert abs(shear_right) == pytest.approx(abs(P)/2, rel=1e-3)
+        assert abs(shear_left) == approx(abs(P)/2, rel=1e-3)
+        assert abs(shear_right) == approx(abs(P)/2, rel=1e-3)
 
         # Check max moment at midspan
         M_midspan = member.moment('Mz', L/2, '1.0D')
         M_max_analytical = abs(P) * L / 4
-        assert abs(M_midspan) == pytest.approx(M_max_analytical, rel=1e-4)
+        assert abs(M_midspan) == approx(M_max_analytical, rel=1e-4)
 
     def test_point_load_arbitrary_position(self):
         """
@@ -152,14 +152,14 @@ class TestSimplySupportedBeams:
         # Check moment at load point
         M_at_load = member.moment('Mz', a, '1.0D')
         M_analytical = abs(P) * a * b / L
-        assert abs(M_at_load) == pytest.approx(M_analytical, rel=1e-4)
+        assert abs(M_at_load) == approx(M_analytical, rel=1e-4)
 
         # Check reactions
         R1_analytical = abs(P) * b / L
 
         # Shear at left support equals R1
         V_left = member.shear('Fy', 0.01, '1.0D')
-        assert abs(V_left) == pytest.approx(R1_analytical, rel=1e-3)
+        assert abs(V_left) == approx(R1_analytical, rel=1e-3)
 
     def test_triangular_load_zero_at_left(self):
         """
@@ -189,13 +189,13 @@ class TestSimplySupportedBeams:
         R1_analytical = w_max * L / 6
 
         V_left = member.shear('Fy', 0.01, '1.0D')
-        assert abs(V_left) == pytest.approx(R1_analytical, rel=1e-3)
+        assert abs(V_left) == approx(R1_analytical, rel=1e-3)
 
         # Check max moment location and value
         x_max = L / np.sqrt(3)
         M_max_analytical = w_max * L**2 / (9 * np.sqrt(3))
         M_at_max = member.moment('Mz', x_max, '1.0D')
-        assert abs(M_at_max) == pytest.approx(M_max_analytical, rel=0.02)
+        assert abs(M_at_max) == approx(M_max_analytical, rel=0.02)
 
     def test_two_point_loads_symmetric(self):
         """
@@ -225,11 +225,11 @@ class TestSimplySupportedBeams:
         # Check moment is constant between loads
         M_center = member.moment('Mz', L/2, '1.0D')
         M_analytical = abs(P) * a
-        assert abs(M_center) == pytest.approx(M_analytical, rel=1e-4)
+        assert abs(M_center) == approx(M_analytical, rel=1e-4)
 
         # Check shear is zero between loads
         V_center = member.shear('Fy', L/2, '1.0D')
-        assert abs(V_center) == pytest.approx(0, abs=1e-6)
+        assert abs(V_center) == approx(0, abs=1e-6)
 
     def test_moment_at_end(self):
         """
@@ -261,8 +261,8 @@ class TestSimplySupportedBeams:
         V_right = member.shear('Fy', L-0.1, '1.0D')
         V_analytical = M0 / L
 
-        assert abs(V_left) == pytest.approx(V_analytical, rel=1e-3)
-        assert abs(V_right) == pytest.approx(V_analytical, rel=1e-3)
+        assert abs(V_left) == approx(V_analytical, rel=1e-3)
+        assert abs(V_right) == approx(V_analytical, rel=1e-3)
 
 
 # =============================================================================
@@ -315,10 +315,10 @@ class TestCantileverBeams:
                        err_msg="Moment magnitude does not match |P|(L-x)")
 
         # Max moment at fixed end
-        assert abs(moment[0]) == pytest.approx(abs(P) * L, rel=1e-4)
+        assert abs(moment[0]) == approx(abs(P) * L, rel=1e-4)
 
         # Moment at free end should be zero
-        assert abs(moment[-1]) == pytest.approx(0, abs=1e-6)
+        assert abs(moment[-1]) == approx(0, abs=1e-6)
 
     def test_uniform_load(self):
         """
@@ -357,12 +357,12 @@ class TestCantileverBeams:
         assert_allclose(np.abs(moment), moment_mag_analytical, rtol=1e-4, atol=1e-10)
 
         # Max values at fixed end
-        assert abs(shear[0]) == pytest.approx(abs(w) * L, rel=1e-4)
-        assert abs(moment[0]) == pytest.approx(abs(w) * L**2 / 2, rel=1e-4)
+        assert abs(shear[0]) == approx(abs(w) * L, rel=1e-4)
+        assert abs(moment[0]) == approx(abs(w) * L**2 / 2, rel=1e-4)
 
         # Values at free end should be zero
-        assert abs(shear[-1]) == pytest.approx(0, abs=1e-6)
-        assert abs(moment[-1]) == pytest.approx(0, abs=1e-6)
+        assert abs(shear[-1]) == approx(0, abs=1e-6)
+        assert abs(moment[-1]) == approx(0, abs=1e-6)
 
     def test_triangular_load_max_at_fixed(self):
         """
@@ -393,8 +393,8 @@ class TestCantileverBeams:
         V_analytical = w_max * L / 2
         M_analytical = w_max * L**2 / 6
 
-        assert abs(V_fixed) == pytest.approx(V_analytical, rel=0.02)
-        assert abs(M_fixed) == pytest.approx(M_analytical, rel=0.02)
+        assert abs(V_fixed) == approx(V_analytical, rel=0.02)
+        assert abs(M_fixed) == approx(M_analytical, rel=0.02)
 
     def test_moment_at_free_end(self):
         """
@@ -468,17 +468,17 @@ class TestFixedEndBeams:
         M_right = member.moment('Mz', L-0.001, '1.0D')
         M_end_analytical = w * L**2 / 12
 
-        assert abs(M_left) == pytest.approx(M_end_analytical, rel=1e-3)
-        assert abs(M_right) == pytest.approx(M_end_analytical, rel=1e-3)
+        assert abs(M_left) == approx(M_end_analytical, rel=1e-3)
+        assert abs(M_right) == approx(M_end_analytical, rel=1e-3)
 
         # Midspan moment (should be half of end moment, opposite sign)
         M_mid = member.moment('Mz', L/2, '1.0D')
         M_mid_analytical = w * L**2 / 24
-        assert abs(M_mid) == pytest.approx(M_mid_analytical, rel=1e-3)
+        assert abs(M_mid) == approx(M_mid_analytical, rel=1e-3)
 
         # Shear at midspan should be zero
         V_mid = member.shear('Fy', L/2, '1.0D')
-        assert abs(V_mid) == pytest.approx(0, abs=1e-6)
+        assert abs(V_mid) == approx(0, abs=1e-6)
 
     def test_point_load_midspan(self):
         """
@@ -506,15 +506,15 @@ class TestFixedEndBeams:
         # End moments
         M_left = member.moment('Mz', 0.001, '1.0D')
         M_end_analytical = abs(P) * L / 8
-        assert abs(M_left) == pytest.approx(M_end_analytical, rel=1e-3)
+        assert abs(M_left) == approx(M_end_analytical, rel=1e-3)
 
         # Midspan moment
         M_mid = member.moment('Mz', L/2, '1.0D')
-        assert abs(M_mid) == pytest.approx(M_end_analytical, rel=1e-3)
+        assert abs(M_mid) == approx(M_end_analytical, rel=1e-3)
 
         # Shear should be P/2
         V_left = member.shear('Fy', L/4, '1.0D')
-        assert abs(V_left) == pytest.approx(abs(P)/2, rel=1e-3)
+        assert abs(V_left) == approx(abs(P)/2, rel=1e-3)
 
 
 # =============================================================================
@@ -556,16 +556,16 @@ class TestProppedCantilever:
         # Moment at fixed end (use slightly relaxed tolerance due to sampling near boundary)
         M_fixed = member.moment('Mz', 0.01, '1.0D')
         M_fixed_analytical = w * L**2 / 8
-        assert abs(M_fixed) == pytest.approx(M_fixed_analytical, rel=0.01)
+        assert abs(M_fixed) == approx(M_fixed_analytical, rel=0.01)
 
         # Moment at pinned end should be zero
         M_pinned = member.moment('Mz', L-0.01, '1.0D')
-        assert abs(M_pinned) == pytest.approx(0, abs=0.5)
+        assert abs(M_pinned) == approx(0, abs=0.5)
 
         # Shear at fixed end (reaction R1)
         V_fixed = member.shear('Fy', 0.01, '1.0D')
         R1_analytical = 5 * w * L / 8
-        assert abs(V_fixed) == pytest.approx(R1_analytical, rel=0.01)
+        assert abs(V_fixed) == approx(R1_analytical, rel=0.01)
 
     def test_point_load_at_midspan(self):
         """
@@ -596,7 +596,7 @@ class TestProppedCantilever:
 
         # Moment at pinned end should be zero
         M_pinned = member.moment('Mz', L - 0.01, '1.0D')
-        assert abs(M_pinned) == pytest.approx(0, abs=1.0)
+        assert abs(M_pinned) == approx(0, abs=1.0)
 
         # Shear at fixed end should be significant
         V_fixed = member.shear('Fy', 0.01, '1.0D')
@@ -604,7 +604,7 @@ class TestProppedCantilever:
 
         # Sum of reactions should equal applied load
         V_pinned = model.nodes['N2'].RxnFY['1.0D']
-        assert abs(V_fixed) + abs(V_pinned) == pytest.approx(abs(P), rel=0.01)
+        assert abs(V_fixed) + abs(V_pinned) == approx(abs(P), rel=0.01)
 
 
 # =============================================================================
@@ -660,14 +660,14 @@ class TestTwoSpanContinuousBeams:
         M_middle_2 = model.members['M2'].moment('Mz', 0.01, '1.0D')
         M_middle_analytical = w * L**2 / 8
 
-        assert abs(M_middle_1) == pytest.approx(M_middle_analytical, rel=0.02)
-        assert abs(M_middle_2) == pytest.approx(M_middle_analytical, rel=0.02)
+        assert abs(M_middle_1) == approx(M_middle_analytical, rel=0.02)
+        assert abs(M_middle_2) == approx(M_middle_analytical, rel=0.02)
 
         # Moments at end supports should be zero
         M_left = model.members['M1'].moment('Mz', 0.01, '1.0D')
         M_right = model.members['M2'].moment('Mz', L-0.01, '1.0D')
-        assert abs(M_left) == pytest.approx(0, abs=0.5)
-        assert abs(M_right) == pytest.approx(0, abs=0.5)
+        assert abs(M_left) == approx(0, abs=0.5)
+        assert abs(M_right) == approx(0, abs=0.5)
 
     def test_equal_spans_point_load_one_span(self):
         """
@@ -704,7 +704,7 @@ class TestTwoSpanContinuousBeams:
         # Moment at middle support
         M_middle = model.members['M1'].moment('Mz', L-0.01, '1.0D')
         M_middle_analytical = 3 * abs(P) * L / 32
-        assert abs(M_middle) == pytest.approx(M_middle_analytical, rel=0.02)
+        assert abs(M_middle) == approx(M_middle_analytical, rel=0.02)
 
     def test_unequal_spans_uniform_load(self):
         """
@@ -745,7 +745,7 @@ class TestTwoSpanContinuousBeams:
         M2_analytical = w * (L1**3 + L2**3) / (8 * (L1 + L2))
 
         M_middle = model.members['M1'].moment('Mz', L1-0.01, '1.0D')
-        assert abs(M_middle) == pytest.approx(M2_analytical, rel=0.02)
+        assert abs(M_middle) == approx(M2_analytical, rel=0.02)
 
 
 # =============================================================================
@@ -801,11 +801,11 @@ class TestThreeSpanContinuousBeams:
         M_support3 = model.members['M3'].moment('Mz', 0.01, '1.0D')
         M_interior_analytical = w * L**2 / 10
 
-        assert abs(M_support2) == pytest.approx(M_interior_analytical, rel=0.02)
-        assert abs(M_support3) == pytest.approx(M_interior_analytical, rel=0.02)
+        assert abs(M_support2) == approx(M_interior_analytical, rel=0.02)
+        assert abs(M_support3) == approx(M_interior_analytical, rel=0.02)
 
         # Symmetry check
-        assert abs(M_support2) == pytest.approx(abs(M_support3), rel=0.01)
+        assert abs(M_support2) == approx(abs(M_support3), rel=0.01)
 
 
 # =============================================================================
@@ -845,14 +845,14 @@ class TestCombinedLoading:
         M_uniform = member.moment('Mz', L/2, 'Uniform')
         M_point = member.moment('Mz', L/2, 'Point')
 
-        assert M_combined == pytest.approx(M_uniform + M_point, rel=1e-6)
+        assert M_combined == approx(M_uniform + M_point, rel=1e-6)
 
         # Test superposition at quarter point
         M_combined_q = member.moment('Mz', L/4, 'Combined')
         M_uniform_q = member.moment('Mz', L/4, 'Uniform')
         M_point_q = member.moment('Mz', L/4, 'Point')
 
-        assert M_combined_q == pytest.approx(M_uniform_q + M_point_q, rel=1e-6)
+        assert M_combined_q == approx(M_uniform_q + M_point_q, rel=1e-6)
 
     def test_multiple_point_loads(self):
         """
@@ -931,8 +931,8 @@ class TestBulkExtractionAccuracy:
             shear_ind = member.shear('Fy', x, '1.0D')
             moment_ind = member.moment('Mz', x, '1.0D')
 
-            assert shear_bulk[i] == pytest.approx(shear_ind, rel=1e-6, abs=1e-10)
-            assert moment_bulk[i] == pytest.approx(moment_ind, rel=1e-6, abs=1e-10)
+            assert shear_bulk[i] == approx(shear_ind, rel=1e-6, abs=1e-10)
+            assert moment_bulk[i] == approx(moment_ind, rel=1e-6, abs=1e-10)
 
     def test_bulk_vs_individual_continuous_beam(self):
         """Compare bulk extraction for continuous beam."""
@@ -974,8 +974,8 @@ class TestBulkExtractionAccuracy:
                 shear_ind = member.shear('Fy', x, '1.0D')
                 moment_ind = member.moment('Mz', x, '1.0D')
 
-                assert shear_bulk[i] == pytest.approx(shear_ind, rel=1e-5, abs=1e-9)
-                assert moment_bulk[i] == pytest.approx(moment_ind, rel=1e-5, abs=1e-9)
+                assert shear_bulk[i] == approx(shear_ind, rel=1e-5, abs=1e-9)
+                assert moment_bulk[i] == approx(moment_ind, rel=1e-5, abs=1e-9)
 
 
 # =============================================================================

@@ -1,5 +1,5 @@
 """
-Pytest tests for FEModel3D.merge_duplicate_nodes.
+Tests for FEModel3D.merge_duplicate_nodes.
 
 This module focuses on correctness of:
 - No-op when nodes are spaced beyond tolerance
@@ -11,7 +11,7 @@ This module focuses on correctness of:
 
 from __future__ import annotations
 
-import pytest
+from rustest import approx
 
 from Pynite.FEModel3D import FEModel3D
 
@@ -220,7 +220,7 @@ def test_merged_node_loads_balance_support_reactions():
     assert model.members['Beam'].j_node is model.nodes['A']
     model.analyze_linear()
     fixed = model.nodes['Fixed']
-    assert fixed.RxnFY['D'] == pytest.approx(30)
-    assert fixed.RxnMZ['D'] == pytest.approx(30)
-    assert fixed.RxnFY['Factored'] == pytest.approx(36)
-    assert fixed.RxnMZ['Factored'] == pytest.approx(31.2)
+    assert fixed.RxnFY['D'] == approx(30)
+    assert fixed.RxnMZ['D'] == approx(30)
+    assert fixed.RxnFY['Factored'] == approx(36)
+    assert fixed.RxnMZ['Factored'] == approx(31.2)

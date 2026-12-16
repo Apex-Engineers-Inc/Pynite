@@ -11,7 +11,7 @@ This benchmark compares:
 1. Traditional approach: Call individual array methods per combo
 2. Optimized approach: Use bulk force extraction methods
 
-Run with: python -m pytest Testing/benchmark_wall_design.py -v -s
+Run with: python Testing/benchmark_wall_design.py
 """
 
 import time

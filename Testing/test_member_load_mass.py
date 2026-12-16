@@ -1,7 +1,7 @@
 """Verify load-to-mass projection using independently known member axes."""
 
 import numpy as np
-import pytest
+from rustest import approx, mark, param
 
 from Pynite import FEModel3D
 
@@ -23,17 +23,17 @@ def make_cantilever(end=(8, 6, 0), rotation=0):
 # Rows are the local unit axes expressed in global coordinates, from geometry.
 # No expected load vector is calculated using Member3D.T().
 GEOMETRIES = [
-    pytest.param((10, 0, 0), 0, ((1, 0, 0), (0, 1, 0), (0, 0, 1)), id='horizontal'),
-    pytest.param((8, 6, 0), 0, ((0.8, 0.6, 0), (-0.6, 0.8, 0), (0, 0, 1)), id='inclined'),
-    pytest.param((0, 10, 0), 0, ((0, 1, 0), (-1, 0, 0), (0, 0, 1)), id='vertical'),
-    pytest.param((10, 0, 0), 90, ((1, 0, 0), (0, 0, 1), (0, -1, 0)), id='rolled'),
+    param((10, 0, 0), 0, ((1, 0, 0), (0, 1, 0), (0, 0, 1)), id='horizontal'),
+    param((8, 6, 0), 0, ((0.8, 0.6, 0), (-0.6, 0.8, 0), (0, 0, 1)), id='inclined'),
+    param((0, 10, 0), 0, ((0, 1, 0), (-1, 0, 0), (0, 0, 1)), id='vertical'),
+    param((10, 0, 0), 90, ((1, 0, 0), (0, 0, 1), (0, -1, 0)), id='rolled'),
 ]
 
 
-@pytest.mark.parametrize('end,rotation,axes', GEOMETRIES)
-@pytest.mark.parametrize('load_axis', range(3))
-@pytest.mark.parametrize('mass_direction', ['X', 'Y', 'Z'])
-@pytest.mark.parametrize('kind', ['point', 'distributed'])
+@mark.parametrize('end,rotation,axes', GEOMETRIES)
+@mark.parametrize('load_axis', range(3))
+@mark.parametrize('mass_direction', ['X', 'Y', 'Z'])
+@mark.parametrize('kind', ['point', 'distributed'])
 def test_local_load_mass_projection(end, rotation, axes, load_axis, mass_direction, kind):
     """A force component divided by g gives mass in the selected GLOBAL direction."""
     model = make_cantilever(end, rotation)
@@ -48,11 +48,11 @@ def test_local_load_mass_projection(end, rotation, axes, load_axis, mass_directi
     model.add_member_pt_load('M', 'Fy', -99999, 1, case='Excluded')
     mass, x = model.members['M']._calc_load_mass('Mass', mass_direction, gravity=9.81)
     component = axes[load_axis]['XYZ'.index(mass_direction)]
-    assert mass == pytest.approx(abs(1.5*1000*component)/9.81, abs=1e-12)
-    assert x == pytest.approx(5)
+    assert mass == approx(abs(1.5*1000*component)/9.81, abs=1e-12)
+    assert x == approx(5)
 
 
-@pytest.mark.parametrize('mass_direction', ['X', 'Y', 'Z'])
+@mark.parametrize('mass_direction', ['X', 'Y', 'Z'])
 def test_global_point_load_mass(mass_direction):
     """Global force inputs retain their direct component interpretation."""
     model = make_cantilever()
@@ -60,8 +60,8 @@ def test_global_point_load_mass(mass_direction):
         model.add_member_pt_load('M', direction, force, 4, case='D')
     mass, x = model.members['M']._calc_load_mass('Mass', mass_direction, 9.81)
     force = {'X': 200, 'Y': 300, 'Z': 400}[mass_direction]
-    assert mass == pytest.approx(1.5*force/9.81)
-    assert x == pytest.approx(4)
+    assert mass == approx(1.5*force/9.81)
+    assert x == approx(4)
 
 
 def test_point_load_mass_combination_and_location():
@@ -72,21 +72,21 @@ def test_point_load_mass_combination_and_location():
     model.add_member_pt_load('M', 'Mz', 500, 3, case='D')
     model.add_load_combo('Mass', {'D': 1.5, 'L': 0.5})
     mass, x = model.members['M']._calc_load_mass('Mass', 'Y', 9.81)
-    assert mass == pytest.approx(0.8*(1500 + 1000)/9.81)
-    assert x == pytest.approx((1500*2 + 1000*8)/(1500 + 1000))
+    assert mass == approx(0.8*(1500 + 1000)/9.81)
+    assert x == approx((1500*2 + 1000*8)/(1500 + 1000))
 
 
-@pytest.mark.parametrize('direction,component', [('Fx', 0.6), ('Fy', 0.8), ('Fz', 0)])
+@mark.parametrize('direction,component', [('Fx', 0.6), ('Fy', 0.8), ('Fz', 0)])
 def test_tapered_local_load_total_mass(direction, component):
     """The projected trapezoid area gives total mass, independently of its lumping."""
     model = make_cantilever()
     model.add_member_dist_load('M', direction, -100, -200, 2, 8, case='D')
     mass, _ = model.members['M']._calc_load_mass('Mass', 'Y', 9.81)
     # This checks force integration only. Distributed-load centroid is separate behavior.
-    assert mass == pytest.approx(abs(1.5*component*(100 + 200)/2*(8 - 2))/9.81)
+    assert mass == approx(abs(1.5*component*(100 + 200)/2*(8 - 2))/9.81)
 
 
-@pytest.mark.parametrize('kind', ['point', 'distributed'])
+@mark.parametrize('kind', ['point', 'distributed'])
 def test_modal_local_and_global_loads_are_equivalent(kind):
     """Representing the same physical load in another basis preserves frequencies."""
     frequencies = []

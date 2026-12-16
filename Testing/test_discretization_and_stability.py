@@ -11,7 +11,7 @@ MIT License
 Copyright (c) 2020 D. Craig Brinck, SE; tamalone1
 """
 
-import pytest
+from rustest import fixture, raises
 
 from Pynite import FEModel3D
 from Pynite.PhysMember import PhysMember
@@ -22,7 +22,7 @@ from Pynite import Analysis
 # Fixtures for common model setups
 # =============================================================================
 
-@pytest.fixture
+@fixture
 def basic_model():
     """Create a basic model with material and section defined."""
     model = FEModel3D()
@@ -31,7 +31,7 @@ def basic_model():
     return model
 
 
-@pytest.fixture
+@fixture
 def wood_model():
     """Create a model with wood material properties for wall framing tests."""
     model = FEModel3D()
@@ -553,7 +553,7 @@ class TestIdentifyUnstableNodes:
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
         # This should raise an instability error
-        with pytest.raises(Exception) as exc_info:
+        with raises(Exception) as exc_info:
             model.analyze_linear(check_stability=True)
 
         # The error should mention instability
@@ -596,7 +596,7 @@ class TestImprovedErrorMessages:
         model.add_node_load('TP1', 'FY', -1000, 'Case 1')
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
-        with pytest.raises(Exception) as exc_info:
+        with raises(Exception) as exc_info:
             model.analyze_linear()
 
         error_msg = str(exc_info.value)
@@ -624,7 +624,7 @@ class TestImprovedErrorMessages:
         model.add_load_combo('Combo 1', {'Case 1': 1.0})
 
         # Run with check_stability=False to trigger our improved error path
-        with pytest.raises(Exception) as exc_info:
+        with raises(Exception) as exc_info:
             model.analyze_linear(check_stability=False)
 
         error_msg = str(exc_info.value).lower()

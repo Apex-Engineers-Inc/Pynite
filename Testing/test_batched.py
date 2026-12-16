@@ -1,7 +1,7 @@
 """Tests that analyze_linear(batched=True) and get_all_member_forces(batched=True) match the standard code."""
 
 import numpy as np
-import pytest
+from rustest import approx, mark, raises
 
 from Pynite import FEModel3D
 
@@ -234,7 +234,7 @@ def add_quad(m):
     m.add_node_load('A', 'FZ', 1, 'D')
 
 
-@pytest.mark.parametrize('add_element', [add_spring, add_quad])
+@mark.parametrize('add_element', [add_spring, add_quad])
 def test_unsupported_elements_solve_the_standard_way(add_element):
     std, bat = small_frame(), small_frame()
     for m in (std, bat):
@@ -262,11 +262,11 @@ def test_x_outside_member_raises():
     m.analyze_linear(batched=True)
     L = m.members['M1'].L()
     for x in (-1.0, L + 1.0):
-        with pytest.raises(ValueError):
+        with raises(ValueError):
             m.get_all_member_forces(['D'], ['M1'], batched=True, x_arrays={'M1': np.array([0.0, x])})
 
 
-@pytest.mark.parametrize('decimals', [3, 15])
+@mark.parametrize('decimals', [3, 15])
 def test_samples_exactly_on_point_loads(decimals):
     # Shear jumps at a point load, so both codes must pick the same side of it. Many members are
     # needed: the batched code searches them all laid end to end, which costs digits.
@@ -290,7 +290,7 @@ def test_samples_exactly_on_point_loads(decimals):
                          m.get_all_member_forces(['D'], batched=True, x_arrays=x_arrays))
 
 
-@pytest.mark.parametrize('L', [10.0, 10.12345678904, (10**2 + 3**2)**.5])
+@mark.parametrize('L', [10.0, 10.12345678904, (10**2 + 3**2)**.5])
 def test_shear_at_j_end_with_point_load_there(L):
     # The standard code may or may not include a point load exactly at x = L, depending on how
     # L rounds. Batched never does: the shear is the value just inside the end.
@@ -306,4 +306,4 @@ def test_shear_at_j_end_with_point_load_there(L):
     m.analyze_linear(batched=True)
     out = m.get_all_member_forces(['D'], batched=True, x_arrays={'M': np.array([L - 1e-6, L])})
     Fy = out['M']['Fy'][0]
-    assert Fy[1] == Fy[0] == pytest.approx(0, abs=1e-6)
+    assert Fy[1] == Fy[0] == approx(0, abs=1e-6)

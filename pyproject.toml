@@ -76,7 +76,7 @@ dev = [
 ]
 
 [tool.rustest]
-# Installed with the rendering extras. Its pytest plugin isn't used by the tests, and rustest won't
+# Installed with the rendering extras. Its test-runner plugin isn't used by the tests, and rustest won't
 # start while it's unsure about a plugin.
 ignore_plugins = ["platformdirs"]
 
